@@ -20,7 +20,7 @@ def check(**patch):
     return {
         "id": "id_required",
         "execution": "enforcement",
-        "expression": "Id IS NOT NULL",
+        "definition": {"type": "sql", "expression": "Id IS NOT NULL"},
         **patch,
     }
 
@@ -37,7 +37,6 @@ def test_native_json_schema_and_pydantic_roundtrip():
         (Path(__file__).parents[1] / "datam8-model/schema/quality.json").read_text()
     )
     validator = Draft7Validator(schema)
-    native = {"id": "native", "execution": "enforcement", "function": "future_dqx_function"}
     nested = {
         "flag": False,
         "number": 2.5,
@@ -46,20 +45,26 @@ def test_native_json_schema_and_pydantic_roundtrip():
     }
     valid = [
         check(),
-        native,
-        {**native, "arguments": nested},
-        {**native, "arguments": {}},
-        {**native, "execution": "monitoring", "sql": "SELECT 1", "onEmpty": "no_data"},
+        native_check("json", nested),
+        native_check("json", [None, nested]),
+        native_check("yaml", "key: |\n  preserve indentation\n"),
+        native_check("text", "  arbitrary check text\n"),
+        check(enabled=False, severity="info", onViolation="fail"),
+        check(
+            execution="monitoring", input={"type": "sql", "query": "SELECT 1", "onEmpty": "no_data"}
+        ),
     ]
     invalid = [
-        {**native, "expression": "Id > 0"},
         {"id": "missing", "execution": "enforcement"},
-        check(arguments={}),
-        {**native, "function": " "},
-        {**native, "function": None},
-        {**native, "arguments": None},
-        {**native, "arguments": []},
-        {**native, "unknown": 1},
+        native_check("json", None),
+        native_check("json", "opaque"),
+        native_check("yaml", {}),
+        native_check("unknown", []),
+        check(definition={"type": "sql", "expression": " "}),
+        check(execution="monitoring", onViolation="keep"),
+        check(input={"type": "sql", "query": "SELECT 1"}),
+        check(enabled=1),
+        check(function="legacy"),
     ]
     for rule in valid + invalid:
         value = {"checks": [rule]}
@@ -80,19 +85,34 @@ def test_native_json_schema_and_pydantic_roundtrip():
                 QualityCheck.model_validate(rule)
 
 
-def test_native_save_reload_clone_and_unrelated_patch_preserve_arguments(quality_workspace):
+def native_check(format_, value, **patch):
+    return check(definition={"type": "native", "format": format_, "value": value}, **patch)
+
+
+def test_native_save_reload_clone_and_unrelated_patch_preserve_values(quality_workspace):
     factory.get_model()
-    native = {
-        "id": "unique",
-        "execution": "enforcement",
-        "function": "is_unique",
-        "arguments": {
-            "columns": ["Id"],
-            "nulls_distinct": True,
-            "opaque": {"null": None, "list": [False, 2.5, "x"]},
-        },
+    quality = {
+        "checks": [
+            check(),
+            native_check(
+                "json",
+                {
+                    "check": {
+                        "function": "is_unique",
+                        "arguments": {
+                            "columns": ["Id"],
+                            "nulls_distinct": True,
+                            "opaque": {"null": None, "list": [False, 2.5, "x"]},
+                        },
+                    }
+                },
+                id="unique",
+            ),
+            native_check("json", [None, True, 2.5, {"n": 9007199254740993}], id="array"),
+            native_check("yaml", "key: |\n  keep whitespace\r\n", id="yaml", enabled=False),
+            native_check("text", "  raw text\n", id="text", severity="info", onViolation="keep"),
+        ]
     }
-    quality = {"checks": [check(), native]}
     with TestClient(create_app()) as client:
         url = "/entities/modelEntities/Raw/Existing"
         response = client.patch(url, json={"quality": quality})
@@ -131,7 +151,7 @@ def test_fixed_quality_validation_is_atomic_before_coercion(quality_workspace):
         assert client.patch(url, json={"quality": quality}).status_code == 200
         for bad in [
             {"checks": [check(), check()]},
-            {"checks": [check(expression="  ")]},
+            {"checks": [check(definition={"type": "sql", "expression": "  "})]},
             {"checks": [check(definition={})]},
             {"checks": [check(function="is_not_null")]},
             {"checks": [check(arguments={})]},
@@ -164,7 +184,7 @@ def test_fixed_quality_validation_is_atomic_before_coercion(quality_workspace):
             assert response.json()["code"] == "validation_error"
             assert (
                 model.modelEntities.get("Raw/Existing").entity.quality.model_dump(
-                    mode="json", exclude_none=True
+                    mode="json", exclude_unset=True
                 )
                 == quality
             )
@@ -215,7 +235,7 @@ def test_create_clone_and_unrelated_updates_preserve_optional_fields(quality_wor
         )
         assert response.status_code == 200, response.text
         assert (
-            model.modelEntities.get("Raw/Copy").entity.quality.checks[0].expression
+            model.modelEntities.get("Raw/Copy").entity.quality.checks[0].definition.expression
             == "Id IS NOT NULL"
         )
         attributes = payload["attributes"]
@@ -224,7 +244,7 @@ def test_create_clone_and_unrelated_updates_preserve_optional_fields(quality_wor
         assert response.status_code == 200, response.text
         assert (
             model.modelEntities.get("Raw/New").entity.quality.model_dump(
-                mode="json", exclude_none=True
+                mode="json", exclude_unset=True
             )
             == payload["quality"]
         )
@@ -239,7 +259,14 @@ def test_sql_is_opaque_to_core_and_all_checks_can_be_deleted(quality_workspace):
             "invalid SQL is a target concern",
         ]:
             for execution in ["enforcement", "monitoring"]:
-                quality = {"checks": [check(expression=expression, execution=execution)]}
+                quality = {
+                    "checks": [
+                        check(
+                            definition={"type": "sql", "expression": expression},
+                            execution=execution,
+                        )
+                    ]
+                }
                 assert client.patch(url, json={"quality": quality}).status_code == 200
                 assert client.post("/model/save").status_code == 204
                 assert client.post("/model/reload").status_code == 200
@@ -253,28 +280,20 @@ def test_sql_is_opaque_to_core_and_all_checks_can_be_deleted(quality_workspace):
             "checks": [
                 check(
                     execution="monitoring",
-                    expression="measured_value > 0",
-                    sql="SELECT COUNT(*) AS checked_rows, COUNT(*) AS measured_value FROM {target}",
-                    onEmpty="no_data",
+                    definition={"type": "sql", "expression": "measured_value > 0"},
+                    input={
+                        "type": "sql",
+                        "query": "SELECT COUNT(*) AS checked_rows, COUNT(*) AS measured_value FROM {target}",
+                        "onEmpty": "no_data",
+                    },
                 )
             ],
-            "references": {"self": {"entityId": 1}},
         }
         assert client.patch(url, json={"quality": quality}).status_code == 200
         assert client.patch(url, json={"quality": {"checks": []}}).status_code == 200
         assert client.post("/model/save").status_code == 204
         assert client.post("/model/reload").status_code == 200
         assert factory.get_model().modelEntities.get("Raw/Existing").entity.quality.checks == []
-
-
-def test_references_are_checked_against_active_model_entities(quality_workspace):
-    from datam8.errors import Datam8ValidationError
-
-    model = factory.get_model()
-    wrapper = model.modelEntities.get("Raw/Existing")
-    wrapper.update(quality={"checks": [], "references": {"missing": {"entityId": 999999}}})
-    with pytest.raises(Datam8ValidationError, match="Invalid quality reference"):
-        model.validate_quality()
 
 
 def test_two_targets_interpret_the_same_sql_model_without_dqx_in_core(quality_workspace):
@@ -288,7 +307,7 @@ def test_two_targets_interpret_the_same_sql_model_without_dqx_in_core(quality_wo
         (directory / "__modules/payload.py").write_text(
             "from pathlib import Path\nfrom datam8.generate import BasePayload,register_payload\n"
             f'@register_payload("{name}.jinja2")\ndef payload(model,cache):\n'
-            " expression=model.modelEntities.get('Raw/Existing').entity.quality.checks[0].expression\n"
+            " expression=model.modelEntities.get('Raw/Existing').entity.quality.checks[0].definition.expression\n"
             f" return [BasePayload(data={prefix!r}+expression,output_path=Path('result.txt'))]\n"
         )
         model.solution.generatorTargets.append(
@@ -307,3 +326,30 @@ def test_two_targets_interpret_the_same_sql_model_without_dqx_in_core(quality_wo
             assert (
                 quality_workspace.parent / f"output/{name}/result.txt"
             ).read_text().strip() == prefix + "Id IS NOT NULL"
+
+
+def test_target_capability_error_reaches_generation_api(quality_workspace):
+    from datam8_model.solution import GeneratorTarget
+
+    model = factory.get_model()
+    model.modelEntities.get("Raw/Existing").update(
+        quality={"checks": [native_check("yaml", "key: value")]}
+    )
+    source = quality_workspace.parent / "generate" / "example"
+    (source / "__modules").mkdir(parents=True)
+    (source / "__modules/payload.py").write_text(
+        "from datam8.errors import Datam8ValidationError\n"
+        "from datam8.generate import register_payload\n"
+        '@register_payload("target.jinja2")\ndef example(model, cache):\n'
+        ' raise Datam8ValidationError(message="Example requires JSON", '
+        'details={"checkId": "id_required", "field": "definition"})\n'
+    )
+    model.solution.generatorTargets.append(
+        GeneratorTarget(name="example", sourcePath="generate/example", outputPath="output/example")
+    )
+    with TestClient(create_app()) as client:
+        response = client.post("/model/generate", json={"target": "example"})
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "validation_error"
+    assert response.json()["message"] == "Example requires JSON"
+    assert response.json()["details"]["checkId"] == "id_required"

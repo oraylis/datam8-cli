@@ -116,8 +116,11 @@ def __generate_output_unsafe(
 
         results = executor.map(render_payload_for_order, selected_payloads[order])
         executor.shutdown()
-        errors = [_result for _result in results if _result]
-        if errors:
+        render_errors = [result for result in results if result]
+        for error in render_errors:
+            if isinstance(error, errors.Datam8ValidationError):
+                raise error
+        if render_errors:
             raise RenderError()
 
     return _config.output_path

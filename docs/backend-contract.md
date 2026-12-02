@@ -306,45 +306,20 @@ Contract changes must include:
 ## Entity quality requirements
 
 Model entities optionally carry `quality`, defined by the pinned
-[Quality schema](../datam8-model/schema/quality.json). Existing create, patch,
-full-load, save and synchronous generation routes support it; no endpoint is added.
-The closed quality object contains `checks`, optional `maxFailureRatePct` and
-optional `references`. Checks may be empty. Each reference is exactly
-`alias: {"entityId": integer}` and refers to an active model entity.
+[Quality schema](../datam8-model/schema/quality.json) and its
+[semantics](../datam8-model/docs/reference.md#quality-requirements).
+The existing create, patch, full-load, save and synchronous generation routes
+support this field.
 
-A check requires `id`, `execution` (`enforcement` or `monitoring`) and a nonblank
-SQL `expression` or native `function`, exclusively. Native checks optionally carry
-an `arguments` JSON object, which preserves all nested JSON values; omission means
-an empty argument object at execution. Arguments without a function are rejected.
-Function names and arguments are opaque to core validation and pass unchanged to
-the target runtime. No DQX function list or argument schema is enforced.
-Quality serialization omits absent optional fields rather than emitting null
-definitions. Null values nested inside native arguments are preserved.
-Optional shared fields are `severity` (`error` by default, or `warning`),
-`description`, monitoring-only `sql`, and `onEmpty` (`evaluate` by default, or
-`no_data`, only with `sql`). Unknown fields and old open definition/settings
-formats are rejected. There is no conversion or implicit compatibility.
+Core validates structure before coercion, including unique entity-local IDs,
+legal field combinations and JSON-compatible native values. Native JSON
+preserves nested nulls. YAML and text are stored as strings. SQL is passed
+through unchanged. The generation target selects the adapter and determines
+which configurations it can execute.
 
-Core validation checks structure before coercion, unique entity-local IDs, a finite
-percentage in [0, 100], field combinations and reference metadata. Booleans and
-numeric strings are not accepted as numbers. Errors use `validation_error` (HTTP
-400), with `locator` where available, `checkId` where applicable, and `field`.
-Invalid candidate edits do not change entity state. Model-wide validation checks
-active reference IDs. Source refresh preserves local quality. Attribute renames
-require review of SQL column references; they do not rewrite SQL automatically.
-
-Expressions reach the target engine unchanged. NULL behavior follows the engine;
-models must express any desired NULL failure, for example `COALESCE(value > 0, FALSE)`.
-SQL validity is not part of core structural validation. A monitoring query returns
-exactly one row with exactly `checked_rows` (nonnegative BIGINT-compatible integer)
-and `measured_value` (finite number or NULL). `onEmpty` tests `checked_rows = 0`;
-empty row checks remain NO_DATA. Its table placeholders are `{target}` and declared
-`{references.alias}` bindings.
-
-Generation validates common requirements before cleaning output. The solution's
-payloads and templates own table bindings, native rule metadata and runtime
-libraries. SQL errors may surface only at execution; empty inputs may not expose
-every invalid rule. The core
-has no DQX mapping, native function catalogue or SQL execution. A second target
-can consume the declarative contract through its own payloads/templates. Native
-DQX names are platform-specific and are not automatically translated to Fabric.
+Errors use `validation_error` (HTTP 400) with `locator`, `checkId` and `field`
+where applicable. Invalid candidate edits do not change entity state.
+Generation validates common requirements before cleaning output. A target adapter
+can report unsupported definitions through the same structured validation error.
+Source refresh
+preserves quality. Attribute renames require review of SQL column references.

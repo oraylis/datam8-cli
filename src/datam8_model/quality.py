@@ -22,29 +22,73 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, model_serializer, model_validator
 
 
-class QualityReference(BaseModel):
+class Execution(Enum):
+    ENFORCEMENT = "enforcement"
+    MONITORING = "monitoring"
+
+
+class Severity(Enum):
+    ERROR = "error"
+    WARNING = "warning"
+    INFO = "info"
+
+
+class OnViolation(Enum):
+    QUARANTINE = "quarantine"
+    KEEP = "keep"
+    DROP = "drop"
+    FAIL = "fail"
+
+
+class SqlDefinition(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         populate_by_name=True,
         validate_assignment=True,
         revalidate_instances="always",
     )
-    entityId: Annotated[int, Field(ge=0)]
+    type: Literal["sql"]
+    expression: Annotated[str, Field(min_length=1, pattern="\\S")]
+    dialect: Annotated[str | None, Field(min_length=1, pattern="\\S")] = None
+
+    @model_serializer(mode="wrap")
+    def serialize_quality_contract(self, handler: Any) -> dict[str, Any]:
+        # Omit absent model fields, but keep opaque nested JSON null values.
+        return {
+            key: getattr(item, "value", item)
+            for key, item in handler(self).items()
+            if key in self.model_fields_set and item is not None
+        }
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_quality_contract(cls, value: Any, info: ValidationInfo) -> Any:
+        from datam8.quality import validate_quality_value
+
+        candidate = value
+        if isinstance(value, dict) and info.field_name in cls.model_fields:
+            candidate = {key: item for key, item in value.items() if item is not None}
+            for key in ("execution", "severity", "format", "onEmpty", "onViolation"):
+                if key in candidate:
+                    candidate[key] = getattr(candidate[key], "value", candidate[key])
+        check = {"id": "definition", "execution": "monitoring", "definition": candidate}
+        validate_quality_value({"checks": [check]})
+        return value
 
     def to_dict(self) -> dict:
         return self.model_dump(by_alias=True, exclude_unset=True, mode="json")
 
     @staticmethod
-    def from_dict(obj: Any) -> QualityReference:
-        return QualityReference.model_validate(obj, from_attributes=False)
+    def from_dict(obj: Any) -> SqlDefinition:
+        return SqlDefinition.model_validate(obj, from_attributes=False)
 
     @staticmethod
-    def from_json_file(path: Path) -> QualityReference:
+    def from_json_file(path: Path) -> SqlDefinition:
         """Loads ands validates a json file from the given path.
 
         Parameters
@@ -54,7 +98,7 @@ class QualityReference(BaseModel):
 
         Returns
         -------
-        QualityReference
+        SqlDefinition
             Instantiated and validated pydantic model
 
         Raises
@@ -63,7 +107,7 @@ class QualityReference(BaseModel):
             If the data in the json file does not much the model constraints.
         """
         with open(path, encoding="utf-8") as file:
-            model = QualityReference.model_validate_json(file.read())
+            model = SqlDefinition.model_validate_json(file.read())
 
         return model
 
@@ -73,27 +117,164 @@ class QualityReference(BaseModel):
             file.write(self.model_dump_json(**dump_options) + "\n")
 
 
-class Execution(Enum):
-    ENFORCEMENT = "enforcement"
-    MONITORING = "monitoring"
+class Format(Enum):
+    JSON = "json"
+    YAML = "yaml"
+    TEXT = "text"
 
 
-class Severity(Enum):
-    """
-    Defaults to error when omitted.
-    """
+class NativeDefinition(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+        validate_assignment=True,
+        revalidate_instances="always",
+    )
+    type: Literal["native"]
+    format: Format
+    value: Mapping[str, Any] | Sequence[Any] | str
 
-    ERROR = "error"
-    WARNING = "warning"
+    @model_serializer(mode="wrap")
+    def serialize_quality_contract(self, handler: Any) -> dict[str, Any]:
+        # Omit absent model fields, but keep opaque nested JSON null values.
+        return {
+            key: getattr(item, "value", item)
+            for key, item in handler(self).items()
+            if key in self.model_fields_set and item is not None
+        }
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_quality_contract(cls, value: Any, info: ValidationInfo) -> Any:
+        from datam8.quality import validate_quality_value
+
+        candidate = value
+        if isinstance(value, dict) and info.field_name in cls.model_fields:
+            candidate = {key: item for key, item in value.items() if item is not None}
+            for key in ("execution", "severity", "format", "onEmpty", "onViolation"):
+                if key in candidate:
+                    candidate[key] = getattr(candidate[key], "value", candidate[key])
+        check = {"id": "definition", "execution": "monitoring", "definition": candidate}
+        validate_quality_value({"checks": [check]})
+        return value
+
+    def to_dict(self) -> dict:
+        return self.model_dump(by_alias=True, exclude_unset=True, mode="json")
+
+    @staticmethod
+    def from_dict(obj: Any) -> NativeDefinition:
+        return NativeDefinition.model_validate(obj, from_attributes=False)
+
+    @staticmethod
+    def from_json_file(path: Path) -> NativeDefinition:
+        """Loads ands validates a json file from the given path.
+
+        Parameters
+        ----------
+        path : Path
+          The path to the json to be loaded into the model.
+
+        Returns
+        -------
+        NativeDefinition
+            Instantiated and validated pydantic model
+
+        Raises
+        ------
+        ValidationError
+            If the data in the json file does not much the model constraints.
+        """
+        with open(path, encoding="utf-8") as file:
+            model = NativeDefinition.model_validate_json(file.read())
+
+        return model
+
+    def to_json_file(self, path: Path, mode: str, dump_options: dict[str, Any]) -> None:
+        with open(path, mode, encoding="utf-8") as file:
+            # write content to disk including a final new line
+            file.write(self.model_dump_json(**dump_options) + "\n")
 
 
 class OnEmpty(Enum):
-    """
-    Only with sql. Defaults to evaluate; no_data reports NO_DATA when checked_rows is zero after result validation.
-    """
-
     EVALUATE = "evaluate"
     NO_DATA = "no_data"
+
+
+class SqlInput(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+        validate_assignment=True,
+        revalidate_instances="always",
+    )
+    type: Literal["sql"]
+    query: Annotated[str, Field(min_length=1, pattern="\\S")]
+    onEmpty: OnEmpty | None = OnEmpty.EVALUATE
+
+    @model_serializer(mode="wrap")
+    def serialize_quality_contract(self, handler: Any) -> dict[str, Any]:
+        # Omit absent model fields, but keep opaque nested JSON null values.
+        return {
+            key: getattr(item, "value", item)
+            for key, item in handler(self).items()
+            if key in self.model_fields_set and item is not None
+        }
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_quality_contract(cls, value: Any, info: ValidationInfo) -> Any:
+        from datam8.quality import validate_quality_value
+
+        candidate = value
+        if isinstance(value, dict) and info.field_name in cls.model_fields:
+            candidate = {key: item for key, item in value.items() if item is not None}
+            for key in ("execution", "severity", "format", "onEmpty", "onViolation"):
+                if key in candidate:
+                    candidate[key] = getattr(candidate[key], "value", candidate[key])
+        check = {
+            "id": "input",
+            "execution": "monitoring",
+            "definition": {"type": "sql", "expression": "TRUE"},
+            "input": candidate,
+        }
+        validate_quality_value({"checks": [check]})
+        return value
+
+    def to_dict(self) -> dict:
+        return self.model_dump(by_alias=True, exclude_unset=True, mode="json")
+
+    @staticmethod
+    def from_dict(obj: Any) -> SqlInput:
+        return SqlInput.model_validate(obj, from_attributes=False)
+
+    @staticmethod
+    def from_json_file(path: Path) -> SqlInput:
+        """Loads ands validates a json file from the given path.
+
+        Parameters
+        ----------
+        path : Path
+          The path to the json to be loaded into the model.
+
+        Returns
+        -------
+        SqlInput
+            Instantiated and validated pydantic model
+
+        Raises
+        ------
+        ValidationError
+            If the data in the json file does not much the model constraints.
+        """
+        with open(path, encoding="utf-8") as file:
+            model = SqlInput.model_validate_json(file.read())
+
+        return model
+
+    def to_json_file(self, path: Path, mode: str, dump_options: dict[str, Any]) -> None:
+        with open(path, mode, encoding="utf-8") as file:
+            # write content to disk including a final new line
+            file.write(self.model_dump_json(**dump_options) + "\n")
 
 
 class QualityCheck(BaseModel):
@@ -104,40 +285,21 @@ class QualityCheck(BaseModel):
         revalidate_instances="always",
     )
     id: Annotated[str, Field(pattern="^[A-Za-z][A-Za-z0-9_]*$")]
-    execution: Execution
-    expression: Annotated[str | None, Field(min_length=1, pattern="\\S")] = None
-    """
-    Boolean SQL expression passed unchanged to the target engine. Define NULL handling explicitly, for example COALESCE(Amount >= 0, FALSE).
-    """
-    function: Annotated[str | None, Field(min_length=1, pattern="\\S")] = None
-    """
-    Native function name passed unchanged to the target engine. Mutually exclusive with expression; function availability is validated by the runtime.
-    """
-    arguments: Mapping[str, Any] | None = None
-    """
-    Opaque native function arguments, including nested JSON values. Only with function; omitted arguments execute as an empty object.
-    """
-    severity: Severity | None = None
-    """
-    Defaults to error when omitted.
-    """
     description: str | None = None
-    sql: Annotated[str | None, Field(min_length=1, pattern="\\S")] = None
-    """
-    Monitoring-only query returning exactly one row with checked_rows and measured_value. Uses {target} and declared {references.alias} relations.
-    """
-    onEmpty: OnEmpty | None = None
-    """
-    Only with sql. Defaults to evaluate; no_data reports NO_DATA when checked_rows is zero after result validation.
-    """
+    enabled: bool | None = True
+    execution: Execution
+    severity: Severity | None = Severity.ERROR
+    onViolation: OnViolation | None = None
+    definition: SqlDefinition | NativeDefinition
+    input: SqlInput | None = None
 
     @model_serializer(mode="wrap")
     def serialize_quality_contract(self, handler: Any) -> dict[str, Any]:
-        # Omit absent model fields, but keep opaque nested JSON null arguments.
+        # Omit absent model fields, but keep opaque nested JSON null values.
         return {
             key: getattr(item, "value", item)
             for key, item in handler(self).items()
-            if item is not None
+            if key in self.model_fields_set and item is not None
         }
 
     @model_validator(mode="before")
@@ -145,14 +307,15 @@ class QualityCheck(BaseModel):
     def validate_quality_contract(cls, value: Any, info: ValidationInfo) -> Any:
         from datam8.quality import validate_quality_value
 
+        candidate = value
         if isinstance(value, dict) and info.field_name in cls.model_fields:
             candidate = {key: item for key, item in value.items() if item is not None}
-            for key in ("execution", "severity", "onEmpty"):
+            for key in ("execution", "severity", "format", "onEmpty", "onViolation"):
                 if key in candidate:
                     candidate[key] = getattr(candidate[key], "value", candidate[key])
-            validate_quality_value({"checks": [candidate]})
-            return value
-        return validate_quality_value({"checks": [value]})["checks"][0]
+        check = candidate
+        validate_quality_value({"checks": [check]})
+        return value
 
     def to_dict(self) -> dict:
         return self.model_dump(by_alias=True, exclude_unset=True, mode="json")
@@ -193,7 +356,7 @@ class QualityCheck(BaseModel):
 
 class Quality(BaseModel):
     """
-    Declarative SQL or native function quality checks. Solutions configure their target runtime and table bindings.
+    Declarative quality checks. The generation target selects the execution adapter.
     """
 
     model_config = ConfigDict(
@@ -203,22 +366,15 @@ class Quality(BaseModel):
         revalidate_instances="never",
     )
     maxFailureRatePct: Annotated[float | None, Field(ge=0.0, le=100.0)] = None
-    """
-    Fail after valid target and metric writes when the distinct error-row percentage strictly exceeds this value. Omit to disable the gate.
-    """
     checks: Sequence[QualityCheck]
-    references: Mapping[str, QualityReference] | None = None
-    """
-    Named active model entities, used in monitoring SQL as {references.alias}.
-    """
 
     @model_serializer(mode="wrap")
     def serialize_quality_contract(self, handler: Any) -> dict[str, Any]:
-        # Omit absent model fields, but keep opaque nested JSON null arguments.
+        # Omit absent model fields, but keep opaque nested JSON null values.
         return {
             key: getattr(item, "value", item)
             for key, item in handler(self).items()
-            if item is not None
+            if key in self.model_fields_set and item is not None
         }
 
     @model_validator(mode="before")
