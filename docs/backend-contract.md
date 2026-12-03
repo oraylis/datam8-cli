@@ -312,8 +312,10 @@ The existing create, patch, full-load, save and synchronous generation routes
 support this field.
 
 Core validates structure before coercion, including unique entity-local IDs,
-legal field combinations and JSON-compatible native values. Native JSON
-preserves nested nulls. YAML and text are stored as strings. SQL is passed
+legal field combinations and JSON-compatible native values. A native JSON
+value must be an object. Nested arrays and nulls are preserved. A stored
+array at the root produces a validation error when loading the model.
+YAML and text are stored as strings. SQL is passed
 through unchanged. The generation target selects the adapter and determines
 which configurations it can execute.
 

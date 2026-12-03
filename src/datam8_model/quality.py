@@ -132,7 +132,7 @@ class NativeDefinition(BaseModel):
     )
     type: Literal["native"]
     format: Format
-    value: Mapping[str, Any] | Sequence[Any] | str
+    value: Mapping[str, Any] | str
 
     @model_serializer(mode="wrap")
     def serialize_quality_contract(self, handler: Any) -> dict[str, Any]:

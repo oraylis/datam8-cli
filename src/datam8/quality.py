@@ -124,8 +124,10 @@ def validate_quality_value(value: Any, locator: str | None = None) -> dict[str, 
             format_ = definition["format"]
             native_value = definition["value"]
             if format_ == "json":
-                if not isinstance(native_value, (dict, list)) or not _is_json(native_value):
-                    invalid("Native JSON must be a JSON object or array", "definition.value")
+                if not isinstance(native_value, dict):
+                    invalid("Native JSON must be an object at the root", "definition.value")
+                if not _is_json(native_value):
+                    invalid("Native JSON contains invalid JSON values", "definition.value")
             elif format_ in ("yaml", "text"):
                 if not isinstance(native_value, str):
                     invalid("Native YAML and text must be strings", "definition.value")

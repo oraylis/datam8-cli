@@ -46,7 +46,7 @@ def test_native_json_schema_and_pydantic_roundtrip():
     valid = [
         check(),
         native_check("json", nested),
-        native_check("json", [None, nested]),
+        native_check("json", {}),
         native_check("yaml", "key: |\n  preserve indentation\n"),
         native_check("text", "  arbitrary check text\n"),
         check(enabled=False, severity="info", onViolation="fail"),
@@ -56,6 +56,8 @@ def test_native_json_schema_and_pydantic_roundtrip():
     ]
     invalid = [
         {"id": "missing", "execution": "enforcement"},
+        native_check("json", []),
+        native_check("json", [None, nested]),
         native_check("json", None),
         native_check("json", "opaque"),
         native_check("yaml", {}),
@@ -108,7 +110,9 @@ def test_native_save_reload_clone_and_unrelated_patch_preserve_values(quality_wo
                 },
                 id="unique",
             ),
-            native_check("json", [None, True, 2.5, {"n": 9007199254740993}], id="array"),
+            native_check(
+                "json", {"items": [None, True, 2.5, {"n": 9007199254740993}]}, id="nested"
+            ),
             native_check("yaml", "key: |\n  keep whitespace\r\n", id="yaml", enabled=False),
             native_check("text", "  raw text\n", id="text", severity="info", onViolation="keep"),
         ]
@@ -141,6 +145,27 @@ def test_native_save_reload_clone_and_unrelated_patch_preserve_values(quality_wo
         json.loads((quality_workspace.parent / "model/Raw/Existing.json").read_text())["quality"]
         == quality
     )
+
+
+def test_native_json_root_array_is_rejected_on_write_and_reload(quality_workspace):
+    factory.get_model()
+    quality = {"checks": [native_check("json", [{"columns": ["Id"]}])]}
+    with TestClient(create_app()) as client:
+        response = client.patch("/entities/modelEntities/Raw/Existing", json={"quality": quality})
+        assert response.status_code == 400, response.text
+        assert response.json()["details"]["field"] == "quality.checks.id_required.definition.value"
+        assert "Native JSON must be an object at the root" in response.json()["message"]
+
+        model_file = quality_workspace.parent / "model/Raw/Existing.json"
+        entity = json.loads(model_file.read_text(encoding="utf-8"))
+        entity["quality"] = quality
+        contents = json.dumps(entity).encode("utf-8")
+        model_file.write_bytes(contents)
+        response = client.post("/model/reload")
+        assert response.status_code == 400, response.text
+        assert "Native JSON must be an object at the root" in response.json()["message"]
+        assert model_file.read_bytes() == contents
+        assert factory.get_model().modelEntities.get("Raw/Existing").entity.quality is None
 
 
 def test_fixed_quality_validation_is_atomic_before_coercion(quality_workspace):
