@@ -141,6 +141,22 @@ class Batch(BaseModel):
     operations: list[Operation]
 
 
+def _store_solution_paths(
+    original: dict[str, Any],
+    submitted: dict[str, Any],
+    persisted: dict[str, Any],
+    keys: tuple[str, ...],
+) -> None:
+    for key in keys:
+        value = submitted.get(key)
+        if key not in persisted or not isinstance(value, str):
+            continue
+        previous = original.get(key)
+        persisted[key] = (
+            previous if isinstance(previous, str) and value == str(Path(previous)) else value
+        )
+
+
 def update_solution_file(solution_path: Path, patch: Any) -> s.Solution:
     """Validate and persist a partial solution descriptor update."""
     if not isinstance(patch, dict) or not patch:
@@ -149,11 +165,10 @@ def update_solution_file(solution_path: Path, patch: Any) -> s.Solution:
         raise errors.Datam8ValidationError(message="schemaVersion is managed by migrations")
 
     from datam8 import parser
-    from datam8.model.model import MODEL_DUMP_OPTIONS
 
-    current = parser.parse_solution_file(solution_path)
-    data = current.model_dump(mode="json", by_alias=True, exclude_unset=True)
-    data.update(patch)
+    parser.parse_solution_file(solution_path)
+    original = json.loads(solution_path.read_text(encoding="utf-8"))
+    data = original | patch
     try:
         updated = s.Solution.model_validate(data)
     except ValidationError as err:
@@ -161,7 +176,25 @@ def update_solution_file(solution_path: Path, patch: Any) -> s.Solution:
             message="Invalid solution update",
             details=err.errors(include_input=False, include_url=False),
         ) from err
-    updated.to_json_file(solution_path, "w", MODEL_DUMP_OPTIONS)
+    persisted = updated.model_dump(
+        mode="json", by_alias=True, exclude_unset=True, exclude_none=True
+    )
+    _store_solution_paths(
+        original, data, persisted, ("basePath", "modelPath", "pluginsPath", "diagramPath")
+    )
+    original_targets = {target["name"]: target for target in original["generatorTargets"]}
+    for submitted, target in zip(
+        data["generatorTargets"], persisted["generatorTargets"], strict=True
+    ):
+        _store_solution_paths(
+            original_targets.get(target["name"], {}),
+            submitted,
+            target,
+            ("sourcePath", "outputPath"),
+        )
+    solution_path.write_text(
+        json.dumps(persisted, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     return updated
 
 

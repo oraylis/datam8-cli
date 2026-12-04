@@ -149,7 +149,9 @@ editor. Runtime configuration changes and process failure may require a restart.
   persists the model and deletes its local source file only when no remaining function
   references it.
 - `PATCH /solution` accepts a partial solution object and writes the validated settings
-  to the `.dm8s` file. `schemaVersion` is managed by migrations. The API reloads the
+  to the `.dm8s` file. When the request echoes a path in the platform's normalized
+  form, the file keeps the original path spelling, including for generator targets
+  matched by name. `schemaVersion` is managed by migrations. The API reloads the
   active solution after a successful update and returns 409 when model changes are pending.
 - A bare function filename first resolves beside the entity JSON, then in its
   same-named subdirectory for older solutions. Renaming an entity keeps function

@@ -315,6 +315,44 @@ def test_solution_update_cli_and_api_share_validation(workspace, monkeypatch):
     assert json.loads(workspace.read_text(encoding="utf-8"))["generatorTargets"][0]["name"] == "api"
 
 
+@pytest.mark.parametrize("entry_point", ["cli", "api"])
+def test_solution_update_preserves_path_spelling(workspace, monkeypatch, entry_point):
+    original = json.loads(workspace.read_text(encoding="utf-8"))
+    original["basePath"] = "./base"
+    original["generatorTargets"] = [
+        {
+            "name": name,
+            "isDefault": index == 0,
+            "sourcePath": f"./generate/{name}",
+            "outputPath": f"output/{name}",
+        }
+        for index, name in enumerate(["databricks", "docs"])
+    ]
+    workspace.write_text(json.dumps(original), encoding="utf-8")
+
+    config.set_solution(workspace)
+    monkeypatch.setattr(config, "lazy", True)
+    monkeypatch.setattr(factory, "_model", None)
+    factory.create_model()
+    client = TestClient(create_app())
+    settings = client.get("/solution").json()
+    targets = settings["generatorTargets"]
+    targets[0]["isDefault"] = False
+    targets[1]["isDefault"] = True
+    targets[1]["outputPath"] = "output/new-docs"
+    patch = {"basePath": settings["basePath"], "generatorTargets": targets}
+    if entry_point == "cli":
+        run(workspace, "solution", "update", "--data", json.dumps(patch))
+    else:
+        response = client.patch("/solution", json=patch)
+        assert response.status_code == 200, response.text
+
+    original["generatorTargets"][0]["isDefault"] = False
+    original["generatorTargets"][1]["isDefault"] = True
+    original["generatorTargets"][1]["outputPath"] = "output/new-docs"
+    assert json.loads(workspace.read_text(encoding="utf-8")) == original
+
+
 def test_api_create_solution_uses_initial_settings_and_backend_defaults(workspace, tmp_path):
     config.set_solution(workspace)
     config.lazy = True
