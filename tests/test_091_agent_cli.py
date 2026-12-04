@@ -353,6 +353,76 @@ def test_solution_update_preserves_path_spelling(workspace, monkeypatch, entry_p
     assert json.loads(workspace.read_text(encoding="utf-8")) == original
 
 
+@pytest.mark.parametrize("entry_point", ["cli", "api"])
+@pytest.mark.parametrize(
+    "path_key",
+    [
+        "basePath",
+        "modelPath",
+        "pluginsPath",
+        "diagramPath",
+        "sourcePath",
+        "outputPath",
+    ],
+)
+def test_solution_update_rejects_paths_outside_solution(
+    workspace, monkeypatch, entry_point, path_key
+):
+    original = workspace.read_text(encoding="utf-8")
+    config.set_solution(workspace)
+    monkeypatch.setattr(config, "lazy", True)
+    monkeypatch.setattr(factory, "_model", None)
+    factory.create_model()
+    client = TestClient(create_app())
+    if path_key in {"sourcePath", "outputPath"}:
+        target = {
+            "name": "default",
+            "isDefault": True,
+            "sourcePath": "generate",
+            "outputPath": "output",
+        }
+        target[path_key] = "../outside"
+        patch = {"generatorTargets": [target]}
+    else:
+        patch = {path_key: "../outside"}
+
+    if entry_point == "cli":
+        result = run(workspace, "solution", "update", "--data", json.dumps(patch), code=2)
+        assert result["error"]["code"] == "validation_error"
+    else:
+        response = client.patch("/solution", json=patch)
+        assert response.status_code == 400
+
+    assert workspace.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("entry_point", ["cli", "api"])
+def test_solution_update_preserves_paths_when_renaming_target(workspace, monkeypatch, entry_point):
+    original = json.loads(workspace.read_text(encoding="utf-8"))
+    original["generatorTargets"][0]["sourcePath"] = "./generate"
+    original["generatorTargets"][0]["outputPath"] = "./output"
+    workspace.write_text(json.dumps(original), encoding="utf-8")
+    config.set_solution(workspace)
+    monkeypatch.setattr(config, "lazy", True)
+    monkeypatch.setattr(factory, "_model", None)
+    factory.create_model()
+    client = TestClient(create_app())
+    settings = client.get("/solution").json()
+    settings["generatorTargets"][0]["name"] = "renamed"
+    patch = {"generatorTargets": settings["generatorTargets"]}
+
+    if entry_point == "cli":
+        run(workspace, "solution", "update", "--data", json.dumps(patch))
+    else:
+        response = client.patch("/solution", json=patch)
+        assert response.status_code == 200, response.text
+
+    saved_target = json.loads(workspace.read_text(encoding="utf-8"))["generatorTargets"][0]
+    assert saved_target["name"] == "renamed"
+    assert saved_target["sourcePath"] == "./generate"
+    assert saved_target["outputPath"] == "./output"
+
+
 def test_api_create_solution_uses_initial_settings_and_backend_defaults(workspace, tmp_path):
     config.set_solution(workspace)
     config.lazy = True

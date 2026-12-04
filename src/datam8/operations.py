@@ -31,6 +31,7 @@ from datam8 import config, errors, factory, functions, source
 from datam8.model import EntityWrapper
 from datam8.model.model import Model, class_from_type
 from datam8.plugins.navigation import normalize_source_item
+from datam8.solution.solution import validate_solution_paths
 from datam8_model import base as b
 from datam8_model import folder as f
 from datam8_model import model as m
@@ -179,15 +180,16 @@ def update_solution_file(solution_path: Path, patch: Any) -> s.Solution:
     persisted = updated.model_dump(
         mode="json", by_alias=True, exclude_unset=True, exclude_none=True
     )
+    validate_solution_paths(solution_path, updated)
     _store_solution_paths(
         original, data, persisted, ("basePath", "modelPath", "pluginsPath", "diagramPath")
     )
     original_targets = {target["name"]: target for target in original["generatorTargets"]}
-    for submitted, target in zip(
-        data["generatorTargets"], persisted["generatorTargets"], strict=True
+    for index, (submitted, target) in enumerate(
+        zip(data["generatorTargets"], persisted["generatorTargets"], strict=True)
     ):
         _store_solution_paths(
-            original_targets.get(target["name"], {}),
+            original_targets.get(target["name"], original["generatorTargets"][index]),
             submitted,
             target,
             ("sourcePath", "outputPath"),

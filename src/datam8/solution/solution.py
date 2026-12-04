@@ -40,6 +40,23 @@ SAMPLE_SOLUTION_DOWNLOAD_URL: Final[str] = (
 )
 
 
+def validate_solution_paths(solution_path: Path, solution: s.Solution) -> set[Path]:
+    """Ensure configured directories resolve inside the solution directory."""
+    solution_root = solution_path.parent.resolve()
+    solution_dirs = [solution.basePath, solution.modelPath, solution.pluginsPath]
+    if solution.diagramPath:
+        solution_dirs.append(solution.diagramPath)
+    for target in solution.generatorTargets:
+        solution_dirs.extend((target.sourcePath, target.outputPath))
+    directories = {solution_root / directory for directory in solution_dirs}
+    for directory in directories:
+        if not directory.resolve().is_relative_to(solution_root):
+            raise errors.Datam8ValidationError(
+                message="Solution paths must stay inside the solution directory"
+            )
+    return directories
+
+
 def _copy_default_base_entities(base_path: Path) -> None:
     standard_files_path = resources.files("datam8.solution")
 
@@ -83,17 +100,7 @@ def init_solution(solution_path: Path, settings: dict[str, Any] | None = None) -
         raise errors.Datam8ValidationError(message=f"Invalid solution settings: {err}") from err
 
     solution_root = solution_path.parent.resolve()
-    solution_dirs = [solution.basePath, solution.modelPath, solution.pluginsPath]
-    if solution.diagramPath:
-        solution_dirs.append(solution.diagramPath)
-    for target in solution.generatorTargets:
-        solution_dirs.extend((target.sourcePath, target.outputPath))
-    directories = {solution_root / directory for directory in solution_dirs}
-    for directory in directories:
-        if not directory.resolve().is_relative_to(solution_root):
-            raise errors.Datam8ValidationError(
-                message="Solution paths must stay inside the solution directory"
-            )
+    directories = validate_solution_paths(solution_path, solution)
 
     utils.mkdir(solution_path.parent, recursive=True)
 
