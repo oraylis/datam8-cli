@@ -42,14 +42,14 @@ Conversion failures identify the affected path and stop loading.
 The current `create_app().openapi()` exposes these domains (no `/api` prefix):
 
 - `GET /health` (204), `GET /version` (`schemaVersion`, `appVersion`), `GET /config`.
-- `GET /solution`, `GET /solution/full`.
+- `GET|PATCH /solution`, `GET /solution/full`, `POST /solution/new-project`.
 - `GET /entities`, `GET|PUT|PATCH|DELETE /entities/{locator}`, `PUT /entities/clone`,
   `POST /entities/rename`, `POST /entities/move`, `POST /entities/move-single`.
 - `POST /model/save`, `POST /model/reload`, `GET /model/unsaved`.
 - `POST /model/generate`: optional body `{ "target": "...", "cleanOutput": true,
   "payloads": [] }`; synchronous response `{ "target": "...", "outputPath": "...",
   "message": null }`. Uses the currently loaded solution.
-- `/functions/*` for function retrieval, updates and moves.
+- `/functions/*` for function retrieval, creation, updates, deletion and moves.
 - `GET /plugins`, `POST /plugins/reload`, `GET /plugins/{plugin_id}` and its
   `/ui-schema`, `/data-type-mappings`, `/connection-properties` subpaths.
 - `POST /secrets/check`, `PUT /secrets/set`.
@@ -59,6 +59,13 @@ The current `create_app().openapi()` exposes these domains (no `/api` prefix):
 The implemented route surface is authoritative. Workspace selection in browser
 mode reads the solution bound at server startup; entering another path does not
 switch workspaces.
+
+`POST /solution/new-project` creates an empty solution through the backend and
+returns `{ "solutionPath": "..." }`. It accepts an absolute `saveDir`, a
+`solutionName`, and optional initial solution settings (`basePath`, `modelPath`,
+`pluginsPath`, `diagramPath`, and `generatorTargets`). The backend validates the
+settings and creates the referenced directories and default Base entities before
+returning. `schemaVersion` is managed by the backend.
 
 ## Desktop workspace switching
 
@@ -91,6 +98,19 @@ editor. Runtime configuration changes and process failure may require a restart.
 
 ## Entity and function invariants
 
+- Model and folder entity IDs are assigned centrally by the backend on create,
+  clone, source import and migration, uniformly in `1..9007199254740991`,
+  independently of the solution's highest ID. Implicit folders use the same
+  allocator. New IDs avoid IDs already used by either entity type.
+  Create ignores a supplied ID; the returned wrapper's `entity.id` is authoritative.
+  Updates may include the unchanged ID but cannot change it. Rename/move preserve it.
+  Loading (including lazy load/reload) and saving reject duplicate IDs within each
+  entity type and IDs outside that range. Duplicate errors identify the ID and
+  affected locators. Existing valid IDs are retained, including historical overlap
+  between model and folder IDs. Solution repositories must run
+  `datam8 validate --solution <solution.dm8s> --json` as a required merge check on
+  their merged solution state; independent branches cannot reserve each other's IDs.
+  Multiple creates use the regular entity endpoint followed by `/model/save`.
 - `PUT /entities/{locator}` accepts an optional `sourceFile` query parameter for
   Attribute Types, Data Types, Data Sources, Data Source Types, Data Products,
   Zones, Properties and Property Values. It selects the existing collection JSON
@@ -116,8 +136,21 @@ editor. Runtime configuration changes and process failure may require a restart.
   unrelated files keep their source directories in place.
   Function-directory moves are preflighted and rolled back if
   the model move fails. Saving a deleted folder also removes child functions.
+  Empty directory cleanup checks each directory after removing its children, so
+  a deleted folder does not remain solely because it contained empty subdirectories.
 - Function source paths are relative to their model entity. Absolute/drive-qualified
   paths, traversal, empty segments and symlink escapes are rejected.
+- `POST /functions/{modelEntityId}` accepts `{ "stepNo": 1, "name": "Clean",
+  "source": "clean.py", "sourceCode": "..." }`; it creates the transformation and
+  source file, or converts a matching non-function step in place, then persists the
+  model. Sources must be relative `.py` paths inside the entity directory, and an
+  existing file is never overwritten.
+- `DELETE /functions/{modelEntityId}/{stepNo|name}` removes the selected transformation,
+  persists the model and deletes its local source file only when no remaining function
+  references it.
+- `PATCH /solution` accepts a partial solution object and writes the validated settings
+  to the `.dm8s` file. `schemaVersion` is managed by migrations. The API reloads the
+  active solution after a successful update and returns 409 when model changes are pending.
 - A bare function filename first resolves beside the entity JSON, then in its
   same-named subdirectory for older solutions. Renaming an entity keeps function
   files in place and persists an explicit relative path when that fallback was used.
@@ -125,9 +158,9 @@ editor. Runtime configuration changes and process failure may require a restart.
   no surviving entity uses. Missing files are tolerated; shared files, sources
   outside the entity directory and unrelated files are retained. Rename/move copies
   count as surviving entities. Only empty directories are removed afterwards.
-- Desktop function creation remains beside the entity JSON and uses the existing
-  file bridge with `createOnly: true`. Existing direct or legacy source files cause
-  a conflict without overwriting content or committing the transformation change.
+- Desktop function source creation, update, move and deletion use the Function API.
+  Existing direct or legacy source files cause a conflict without overwriting
+  content or committing the transformation change.
 - Built-in plugin IDs use `builtin:*`, for example `builtin:SQLServer`.
 - Preview requires the plugin capability `previewData`.
 
@@ -206,6 +239,11 @@ editor. Runtime configuration changes and process failure may require a restart.
   before the model is changed. Source-only refresh does not read attribute metadata.
 - Returning `None` keeps the default one-source, one-column mapping derived from
   `get_table_metadata()`.
+- Complete refresh adopts the entity description from source metadata. Identical
+  descriptions from multiple sources are accepted; missing descriptions are ignored
+  when another source supplies one. Conflicting descriptions are rejected. If all
+  external sources have no description, the existing description is cleared.
+  Entities without external sources and source-only refresh retain their description.
 - Complete refresh updates source-owned attribute metadata (data type, description,
   business-key flag and supplied properties), while preserving local expressions,
   display names, history, units, refactor names and deletion markers. Existing

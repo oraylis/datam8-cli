@@ -4,10 +4,9 @@ The CLI operates directly on a local solution using the same model operations as
 the [HTTP API](backend-contract.md). It does not require a running server. Each
 command reads persisted state; editor drafts are not part of that state.
 
-For a complete Windows PowerShell example, follow the
-[connected sample workflow](https://github.com/oraylis/datam8/blob/main/docs/user-guide/cli-sample-workflow.md)
-in the central handbook. It covers solution selection, plugin setup and a new
-Address pipeline through all sample layers.
+For a complete model and a first local validation/generation exercise, follow
+[the public sample guide](https://github.com/oraylis/datam8-sample-solution/blob/main/docs/getting-started.md).
+Use the commands below for model maintenance and automation on a disposable copy.
 
 Use `--solution PATH` (`-s`) before or after the command. `DATAM8_SOLUTION_PATH`
 and the current directory remain supported. Use `--json` on the selected command.
@@ -136,6 +135,8 @@ All commands below support `--solution` and `--json`:
   Update uses the same code input and a step/name selector. Move takes a relative
   destination. Delete removes the transformation and only its unshared local file.
   Generic metadata editing does not imply function file creation/deletion.
+- `solution update --data JSON` (or `--file FILE`, with `-` for stdin) applies a partial
+  solution settings update and writes the `.dm8s` file.
 - `plugins list`, `plugins show ID`, `plugins ui-schema ID`,
   `plugins data-type-mappings ID` and `plugins connection-properties ID` inspect
   connector configuration without creating a connection.
