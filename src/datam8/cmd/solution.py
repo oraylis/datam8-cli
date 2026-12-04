@@ -40,9 +40,8 @@ def show(
 ):
     """Read solution paths and generator targets; optionally select fields."""
     common.main_callback(solution_path, log_level, version)
-    data = parser.parse_solution_file(config.solution_path).model_dump(
-        mode="json", exclude_unset=True
-    )
+    solution, values = parser.read_solution_file(config.solution_path)
+    data = parser.dump_solution_settings(solution, values, exclude_unset=True)
     if fields:
         data = {field: data[field] for field in fields.split(",") if field in data}
     if not json_output:

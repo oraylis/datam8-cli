@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from datam8 import config, factory, model, solution
@@ -54,13 +55,13 @@ async def create_solution(body: CreateSolutionBody) -> dict[str, str]:
     return {"solutionPath": str(solution_path)}
 
 
-@solution_router.get("")
-async def get_solution() -> s.Solution:
-    return factory.get_model().solution
+@solution_router.get("", response_model=s.Solution)
+async def get_solution() -> JSONResponse:
+    return JSONResponse(factory.get_model().solution_settings)
 
 
-@solution_router.patch("")
-async def update_solution(body: dict[str, Any]) -> s.Solution:
+@solution_router.patch("", response_model=s.Solution)
+async def update_solution(body: dict[str, Any]) -> JSONResponse:
     model_ = factory.get_model()
     changed, deleted = model_.get_unsaved_entities()
     if changed or deleted:
@@ -69,7 +70,7 @@ async def update_solution(body: dict[str, Any]) -> s.Solution:
     update_solution_file(config.solution_path, body)
     factory._model = await factory.load_model(config.solution_path)
     factory._plugin_manager = None
-    return factory.get_model().solution
+    return JSONResponse(factory.get_model().solution_settings)
 
 
 class DumpSolutionResponse(BaseModel):
@@ -79,8 +80,8 @@ class DumpSolutionResponse(BaseModel):
     folder_entities: list[model.EntityWrapperVariant]
 
 
-@solution_router.get("/full")
-async def get_full_solution() -> DumpSolutionResponse:
+@solution_router.get("/full", response_model=DumpSolutionResponse)
+async def get_full_solution() -> JSONResponse:
     model = factory.get_model()
     base_entities, model_entities, folder_entities = [], [], []
 
@@ -99,4 +100,6 @@ async def get_full_solution() -> DumpSolutionResponse:
         model_entities=model_entities,
         folder_entities=folder_entities,
     )
-    return response
+    data = response.model_dump(mode="json", by_alias=True)
+    data["solution"] = model.solution_settings
+    return JSONResponse(data)

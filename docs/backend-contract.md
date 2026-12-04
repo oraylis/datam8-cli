@@ -148,11 +148,13 @@ editor. Runtime configuration changes and process failure may require a restart.
 - `DELETE /functions/{modelEntityId}/{stepNo|name}` removes the selected transformation,
   persists the model and deletes its local source file only when no remaining function
   references it.
-- `PATCH /solution` accepts a partial solution object and writes the validated settings
-  to the `.dm8s` file. When the request echoes a path in the platform's normalized
-  form, the file keeps the original path spelling, including for generator targets
-  matched by name. `schemaVersion` is managed by migrations. The API reloads the
-  active solution after a successful update and returns 409 when model changes are pending.
+- `GET /solution`, the solution in `GET /solution/full`, and the `PATCH /solution`
+  response preserve the path strings stored in the `.dm8s` file.
+- `PATCH /solution` merges a partial update into the descriptor and validates the whole
+  result before writing. A supplied `generatorTargets` list replaces the existing list.
+  Paths are written as supplied, and existing relative or absolute output paths remain
+  supported. `schemaVersion` is managed by migrations. The API reloads the active
+  solution after a successful update and returns 409 when model changes are pending.
 - A bare function filename first resolves beside the entity JSON, then in its
   same-named subdirectory for older solutions. Renaming an entity keeps function
   files in place and persists an explicit relative path when that fallback was used.

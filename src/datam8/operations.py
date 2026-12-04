@@ -31,7 +31,6 @@ from datam8 import config, errors, factory, functions, source
 from datam8.model import EntityWrapper
 from datam8.model.model import Model, class_from_type
 from datam8.plugins.navigation import normalize_source_item
-from datam8.solution.solution import validate_solution_paths
 from datam8_model import base as b
 from datam8_model import folder as f
 from datam8_model import model as m
@@ -142,23 +141,7 @@ class Batch(BaseModel):
     operations: list[Operation]
 
 
-def _store_solution_paths(
-    original: dict[str, Any],
-    submitted: dict[str, Any],
-    persisted: dict[str, Any],
-    keys: tuple[str, ...],
-) -> None:
-    for key in keys:
-        value = submitted.get(key)
-        if key not in persisted or not isinstance(value, str):
-            continue
-        previous = original.get(key)
-        persisted[key] = (
-            previous if isinstance(previous, str) and value == str(Path(previous)) else value
-        )
-
-
-def update_solution_file(solution_path: Path, patch: Any) -> s.Solution:
+def update_solution_file(solution_path: Path, patch: Any) -> dict[str, Any]:
     """Validate and persist a partial solution descriptor update."""
     if not isinstance(patch, dict) or not patch:
         raise errors.Datam8ValidationError(message="Solution update requires a non-empty object")
@@ -167,8 +150,7 @@ def update_solution_file(solution_path: Path, patch: Any) -> s.Solution:
 
     from datam8 import parser
 
-    parser.parse_solution_file(solution_path)
-    original = json.loads(solution_path.read_text(encoding="utf-8"))
+    _, original = parser.read_solution_file(solution_path)
     data = original | patch
     try:
         updated = s.Solution.model_validate(data)
@@ -177,27 +159,11 @@ def update_solution_file(solution_path: Path, patch: Any) -> s.Solution:
             message="Invalid solution update",
             details=err.errors(include_input=False, include_url=False),
         ) from err
-    persisted = updated.model_dump(
-        mode="json", by_alias=True, exclude_unset=True, exclude_none=True
-    )
-    validate_solution_paths(solution_path, updated)
-    _store_solution_paths(
-        original, data, persisted, ("basePath", "modelPath", "pluginsPath", "diagramPath")
-    )
-    original_targets = {target["name"]: target for target in original["generatorTargets"]}
-    for index, (submitted, target) in enumerate(
-        zip(data["generatorTargets"], persisted["generatorTargets"], strict=True)
-    ):
-        _store_solution_paths(
-            original_targets.get(target["name"], original["generatorTargets"][index]),
-            submitted,
-            target,
-            ("sourcePath", "outputPath"),
-        )
+    persisted = parser.dump_solution_settings(updated, data, exclude_unset=True, exclude_none=True)
     solution_path.write_text(
         json.dumps(persisted, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    return updated
+    return parser.dump_solution_settings(updated, data)
 
 
 def select_key(value: Any, segment: str | int | dict[str, Any]) -> str | int:
