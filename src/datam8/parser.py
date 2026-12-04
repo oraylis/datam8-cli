@@ -22,6 +22,7 @@ This module handles all parsing of json files into generator internal objects.
 
 from __future__ import annotations
 
+import json
 import pathlib
 from concurrent import futures
 from typing import Any
@@ -68,7 +69,7 @@ async def parse_full_solution_async(solution_path: pathlib.Path, /) -> Model:
     """
     logger.debug("Start parsing solution")
 
-    solution = parse_solution_file(solution_path)
+    solution, data = read_solution_file(solution_path)
     # Await every worker before restoring/changing workspace-global paths, even
     # when one parser fails. Otherwise a failed switch could leave a worker
     # reading the next workspace's configuration.
@@ -84,6 +85,7 @@ async def parse_full_solution_async(solution_path: pathlib.Path, /) -> Model:
 
     model = Model(
         solution,
+        solution_settings=dump_solution_settings(solution, data),
         modelEntities=model_entities,  # type: ignore[ty:invalid-argument-type]
         **base_entities,
     )
@@ -98,7 +100,14 @@ def __parse_base_entity_type(entity_type: str, /) -> b.EntityType:
 
 
 def parse_solution_file(path: pathlib.Path, /) -> s.Solution:
-    solution = s.Solution.from_json_file(path)
+    solution, _ = read_solution_file(path)
+    return solution
+
+
+def read_solution_file(path: pathlib.Path, /) -> tuple[s.Solution, dict[str, Any]]:
+    """Read the validated descriptor and retain the original JSON values."""
+    content = path.read_text(encoding="utf-8")
+    solution = s.Solution.model_validate_json(content)
 
     if solution.schemaVersion not in config.supported_model_versions:
         raise errors.NotSupportedModelVersionError(solution.schemaVersion)
@@ -107,7 +116,23 @@ def parse_solution_file(path: pathlib.Path, /) -> s.Solution:
         f"Parsed solution file with schema version: {solution.schemaVersion}",
     )
     logger.debug(solution.model_dump_json(indent=4))
-    return solution
+    return solution, json.loads(content)
+
+
+def dump_solution_settings(
+    solution: s.Solution, data: dict[str, Any], *, exclude_unset=False, exclude_none=False
+) -> dict[str, Any]:
+    """Serialize a validated descriptor with its original path strings."""
+    settings = solution.model_dump(
+        mode="json", by_alias=True, exclude_unset=exclude_unset, exclude_none=exclude_none
+    )
+    for key in ("basePath", "modelPath", "pluginsPath", "diagramPath"):
+        if key in data and key in settings:
+            settings[key] = data[key]
+    for target, values in zip(settings["generatorTargets"], data["generatorTargets"], strict=True):
+        target["sourcePath"] = values["sourcePath"]
+        target["outputPath"] = values["outputPath"]
+    return settings
 
 
 def __parse_model_entities(

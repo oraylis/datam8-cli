@@ -141,7 +141,7 @@ class Batch(BaseModel):
     operations: list[Operation]
 
 
-def update_solution_file(solution_path: Path, patch: Any) -> s.Solution:
+def update_solution_file(solution_path: Path, patch: Any) -> dict[str, Any]:
     """Validate and persist a partial solution descriptor update."""
     if not isinstance(patch, dict) or not patch:
         raise errors.Datam8ValidationError(message="Solution update requires a non-empty object")
@@ -149,11 +149,9 @@ def update_solution_file(solution_path: Path, patch: Any) -> s.Solution:
         raise errors.Datam8ValidationError(message="schemaVersion is managed by migrations")
 
     from datam8 import parser
-    from datam8.model.model import MODEL_DUMP_OPTIONS
 
-    current = parser.parse_solution_file(solution_path)
-    data = current.model_dump(mode="json", by_alias=True, exclude_unset=True)
-    data.update(patch)
+    _, original = parser.read_solution_file(solution_path)
+    data = original | patch
     try:
         updated = s.Solution.model_validate(data)
     except ValidationError as err:
@@ -161,8 +159,11 @@ def update_solution_file(solution_path: Path, patch: Any) -> s.Solution:
             message="Invalid solution update",
             details=err.errors(include_input=False, include_url=False),
         ) from err
-    updated.to_json_file(solution_path, "w", MODEL_DUMP_OPTIONS)
-    return updated
+    persisted = parser.dump_solution_settings(updated, data, exclude_unset=True, exclude_none=True)
+    solution_path.write_text(
+        json.dumps(persisted, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return parser.dump_solution_settings(updated, data)
 
 
 def select_key(value: Any, segment: str | int | dict[str, Any]) -> str | int:

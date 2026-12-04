@@ -136,9 +136,21 @@ class Model:
     folders: EntityRepository[f.Folder]
     modelEntities: EntityRepository[m.ModelEntity]
 
-    def __init__(self, solution: s.Solution, /, **kwargs: EntityRepository[b.BaseEntityType]):
+    def __init__(
+        self,
+        solution: s.Solution,
+        /,
+        *,
+        solution_settings: dict[str, Any] | None = None,
+        **kwargs: EntityRepository[b.BaseEntityType],
+    ):
         self.lock = Lock()
         self.solution = solution
+        self.solution_settings = (
+            solution_settings
+            if solution_settings is not None
+            else solution.model_dump(mode="json", by_alias=True)
+        )
 
         for k, v in kwargs.items():
             v.model = self
