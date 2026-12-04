@@ -7,7 +7,7 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-10-15T09:38:04.3671827Z"
+exclude-newer = "2026-11-27T17:50:56.6884384Z"
 exclude-newer-span = "P1W"
 
 [options.exclude-newer-package]
@@ -553,7 +553,7 @@ wheels = [
 
 [[package]]
 name = "datam8"
-version = "2.1.3"
+version = "2.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "deepdiff" },
