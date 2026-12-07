@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from datam8 import config, factory
 from datam8.api.app import create_app
 from datam8.model import Locator
+from datam8.model.model import EntityFileRef
 
 
 @pytest.fixture
@@ -212,3 +213,76 @@ def test_base_move_to_different_folder_still_changes_source(rename_solution):
     assert moved.source_file == target
     assert target.is_file()
     assert not source.exists()
+
+
+class InterruptedSave(BaseException):
+    """Simulate interruption without running the normal write-error rollback."""
+
+
+@pytest.mark.parametrize("failure", [OSError, InterruptedSave], ids=["write-error", "interrupted"])
+def test_model_save_restores_files_after_partial_rename(rename_solution, monkeypatch, failure):
+    root = rename_solution.parent
+    source = root / "Base/PropertyValues.json"
+    source.write_text(
+        json.dumps(
+            {
+                "type": "propertyValues",
+                "propertyValues": [{"property": "mode", "name": "Original"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reference = root / "Model/Customer.json"
+    reference.write_text(
+        json.dumps(
+            {
+                "id": 1,
+                "name": "Customer",
+                "sources": [],
+                "transformations": [],
+                "attributes": [
+                    {
+                        "ordinalNumber": 1,
+                        "name": "Id",
+                        "attributeType": "ID",
+                        "dataType": {"type": "int", "nullable": False},
+                        "dateAdded": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "relationships": [],
+                "properties": [{"property": "mode", "value": "Original"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    originals = {path: path.read_bytes() for path in (source, reference)}
+    model = asyncio.run(factory.load_model(rename_solution))
+    model.rename_entity("propertyValues/mode/Original", "Renamed")
+    pending = model.get_unsaved_entities()
+    update = EntityFileRef.update
+    writes = []
+
+    def fail_second_write(self, *, wrappers, deleted=()):
+        if wrappers:
+            if writes:
+                raise failure("second file failed")
+            writes.append(self.file_path)
+        return update(self, wrappers=wrappers, deleted=deleted)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EntityFileRef, "update", fail_second_write)
+        with pytest.raises(failure, match="second file failed"):
+            model.save()
+    assert len(writes) == 1
+    assert model.get_unsaved_entities() == pending
+
+    if failure is InterruptedSave:
+        first = writes[0]
+        assert first.read_bytes() != originals[first]
+        model = asyncio.run(factory.load_model(rename_solution))
+        assert model.has_locator("propertyValues/mode/Original")
+        model.rename_entity("propertyValues/mode/Original", "Renamed")
+    assert all(path.read_bytes() == contents for path, contents in originals.items())
+    model.save()
+    assert json.loads(source.read_bytes())["propertyValues"][0]["name"] == "Renamed"
+    assert json.loads(reference.read_bytes())["properties"][0]["value"] == "Renamed"

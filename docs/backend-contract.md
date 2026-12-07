@@ -48,7 +48,8 @@ The current `create_app().openapi()` exposes these domains (no `/api` prefix):
 - `POST /model/save`, `POST /model/reload`, `GET /model/unsaved`.
 - `POST /model/generate`: optional body `{ "target": "...", "cleanOutput": true,
   "payloads": [] }`; synchronous response `{ "target": "...", "outputPath": "...",
-  "message": null }`. Uses the currently loaded solution.
+  "message": null }`. Uses the currently loaded solution. With `cleanOutput`,
+  existing output is replaced only after rendering succeeds.
 - `/functions/*` for function retrieval, creation, updates, deletion and moves.
 - `GET /plugins`, `POST /plugins/reload`, `GET /plugins/{plugin_id}` and its
   `/ui-schema`, `/data-type-mappings`, `/connection-properties` subpaths.
@@ -143,15 +144,17 @@ editor. Runtime configuration changes and process failure may require a restart.
 - `POST /functions/{modelEntityId}` accepts `{ "stepNo": 1, "name": "Clean",
   "source": "clean.py", "sourceCode": "..." }`; it creates the transformation and
   source file, or converts a matching non-function step in place, then persists the
-  model. Sources must be relative `.py` paths inside the entity directory, and an
+  selected entity. Sources must be relative `.py` paths inside the entity directory, and an
   existing file is never overwritten.
 - `DELETE /functions/{modelEntityId}/{stepNo|name}` removes the selected transformation,
-  persists the model and deletes its local source file only when no remaining function
-  references it.
+  persists that entity and deletes its local source file only when no remaining function
+  references it. Reference checks recognize legacy paths. Pending changes to other
+  entities remain unsaved.
 - `GET /solution`, the solution in `GET /solution/full`, and the `PATCH /solution`
   response preserve the path strings stored in the `.dm8s` file.
 - `PATCH /solution` merges a partial update into the descriptor and validates the whole
-  result before writing. A supplied `generatorTargets` list replaces the existing list.
+  result, including loading the candidate model, before replacing the descriptor.
+  A supplied `generatorTargets` list replaces the existing list.
   Paths are written as supplied, and existing relative or absolute output paths remain
   supported. `schemaVersion` is managed by migrations. The API reloads the active
   solution after a successful update and returns 409 when model changes are pending.
@@ -162,6 +165,8 @@ editor. Runtime configuration changes and process failure may require a restart.
   no surviving entity uses. Missing files are tolerated; shared files, sources
   outside the entity directory and unrelated files are retained. Rename/move copies
   count as surviving entities. Only empty directories are removed afterwards.
+- Model saves restore the affected files after a failed write. An interrupted
+  save is recovered when the solution is next loaded.
 - Desktop function source creation, update, move and deletion use the Function API.
   Existing direct or legacy source files cause a conflict without overwriting
   content or committing the transformation change.

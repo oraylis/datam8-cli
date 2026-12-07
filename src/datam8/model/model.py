@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from copy import copy
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any, overload
@@ -26,6 +27,7 @@ from typing import Annotated, Any, overload
 from pydantic import ConfigDict, Field, ValidationError
 
 from datam8 import config, errors, functions, logging, opts, utils
+from datam8.utils.file_safety import atomic_write, model_save_files
 from datam8.utils.ids import generate_entity_id, validate_entity_id
 from datam8_model import attribute as a
 from datam8_model import base as b
@@ -929,7 +931,7 @@ class Model:
 
         return found_locators
 
-    def save(self, locator: str | None = None, /) -> None:
+    def save(self, locator: str | None = None, /, *, delete_source: Path | None = None) -> None:
         """
         Saves the current state of the model or a specific entity to the corresponding json file.
         """
@@ -948,7 +950,7 @@ class Model:
             logger.info("Nothing has changed")
             return
 
-        deleted_functions: set[Path] = set()
+        deleted_functions: set[Path] = {delete_source} if delete_source is not None else set()
         if any(isinstance(w.entity, m.ModelEntity) for w in deleted_wrappers):
             deleted_locators = {w.locator for w in deleted_wrappers}
             retained_ids = {
@@ -993,41 +995,51 @@ class Model:
             no_of_deletions,
         )
 
-        deleted_files = []
+        deleted_files: list[Path] = []
+        saved_refs: dict[Path, EntityFileRef] = {}
+        root = config.solution_folder_path.resolve()
+        descriptor = config.solution_path
+        if descriptor.parent.resolve() != root or not descriptor.is_file():
+            # Library callers can construct a Model without a descriptor on disk.
+            descriptor = root / ".in-memory-model"
+        roots = (
+            (root / self.solution.basePath).resolve(),
+            (root / self.solution.modelPath).resolve(),
+        )
+        with model_save_files(descriptor, [*file_to_wrappers, *deleted_functions], roots=roots):
+            for path, wrappers in file_to_wrappers.items():
+                # Defer the changes to file references and dirty flags until the save commits.
+                file_ref = copy(self._model_files[path])
+                file_ref.renamed_locators = file_ref.renamed_locators.copy()
+                if path.exists():
+                    if file_ref.update(wrappers=wrappers["changed"], deleted=wrappers["deleted"]):
+                        deleted_files.append(path)
+                else:
+                    file_ref.create(wrappers=wrappers["changed"])
+                saved_refs[path] = file_ref
 
-        for _file in file_to_wrappers:
-            logger.debug(f"Saving to {_file}")
+            for source in deleted_functions:
+                if source.is_file():
+                    source.unlink()
+                    deleted_files.append(source)
 
-            if _file.exists():
-                self._model_files[_file].update(wrappers=file_to_wrappers[_file]["changed"])
-                file_deleted = self._model_files[_file].delete(
-                    wrappers=file_to_wrappers[_file]["deleted"]
-                )
-                if file_deleted:
-                    deleted_files.append(_file)
-            else:
-                self._model_files[_file].create(wrappers=file_to_wrappers[_file]["changed"])
-
-            # reset _changed attribute for saved entities
-            for wrapper in file_to_wrappers[_file]["changed"]:
-                wrapper._changed = False
-
-            for wrapper in file_to_wrappers[_file]["deleted"]:
-                del self[wrapper.locator.entityType][wrapper.locator]
+        self._model_files.update(saved_refs)
+        for wrapper in changed_wrappers:
+            wrapper._changed = False
+        for wrapper in deleted_wrappers:
+            del self[wrapper.locator.entityType][wrapper.locator]
 
         # remove file refs if there are no more locators associated with them
         self.cleanup_entity_file_references()
 
-        for source in deleted_functions:
-            if source.is_file():
-                utils.delete_path(source)
-                deleted_files.append(source)
-
         # for every deleted file check if there are now empty sub-directories and if after
         # deleting the file, the containing dir is also empty
-        for wrapper in sorted(deleted_files, key=lambda path: len(path.parts), reverse=True):
-            if wrapper.parent.exists():
-                utils.cleanup_directory(wrapper.parent, config.solution_folder_path)
+        for path in sorted(deleted_files, key=lambda path: len(path.parts), reverse=True):
+            try:
+                if path.parent.exists():
+                    utils.cleanup_directory(path.parent, config.solution_folder_path)
+            except OSError as err:
+                logger.warning("Cannot clean up empty directories around %s: %s", path, err)
 
     def cleanup_entity_file_references(self) -> None:
         deleted_files: list[Path] = []
@@ -1105,96 +1117,19 @@ class EntityFileRef:
             {"type": self._type.value, self._type.value: entities},
         )
 
-        utils.mkdir(self.file_path.parent, recursive=True)
-        _model.to_json_file(self.file_path, "x", MODEL_DUMP_OPTIONS)
+        if self.file_path.exists():
+            raise FileExistsError(self.file_path)
+        atomic_write(self.file_path, (_model.model_dump_json(**MODEL_DUMP_OPTIONS) + "\n").encode())
 
     def delete(self, *, wrappers: list[EntityWrapperVariant]) -> bool:
-        """
-        Raises
-        ------
-        FileNotFoundError
-            If the file to be updated does not exist
-        """
-        if len(wrappers) == 0:
+        return self.update(wrappers=[], deleted=wrappers)
+
+    def update(
+        self, *, wrappers: list[EntityWrapperVariant], deleted: Sequence[EntityWrapperVariant] = ()
+    ) -> bool:
+        """Apply changes and deletions together. Return whether the file was removed."""
+        if not wrappers and not deleted:
             return False
-
-        logger.debug(f"Trying to delete %s entities from {self.file_path}", len(wrappers))
-
-        match self._type:
-            case b.EntityType.MODEL_ENTITIES:
-                if len(wrappers) > 1:
-                    raise utils.create_error(
-                        "Only one wrapper to update allowed when updating single model file"
-                    )
-                utils.delete_path(self.file_path)
-                self.locators = []
-                return True
-
-            case _:
-                current_content = b.BaseEntities.from_json_file(self.file_path)
-                entities: list[b.BaseEntityType] = getattr(current_content.root, self._type.value)
-                deleted_wrappers = [
-                    w
-                    for w in wrappers
-                    # in case the wrapper was just renamed, dont remove it, so the change can overwrite
-                    # the old value
-                    if w.locator not in self.renamed_locators
-                ]
-
-                # remove all entities whose locator is part of the to-be-deleted wrapper list
-                # do the same for locators and store them in the file reference object
-                if self._type == b.EntityType.PROPERTY_VALUES:
-                    # to compare property values the name is not enough for a comparison
-                    # both the name (value) and the property is necessary
-                    entities_to_remove = [
-                        (w.entity.property, w.locator.entityName)
-                        for w in deleted_wrappers
-                        if isinstance(w.entity, p.PropertyValue)
-                    ]
-                    entities = [
-                        e
-                        for e in entities
-                        if isinstance(e, p.PropertyValue)
-                        and (e.property, e.name) not in entities_to_remove
-                    ]
-                else:
-                    entities_to_remove = [w.locator.entityName for w in deleted_wrappers]
-                    entities = [e for e in entities if e.name not in entities_to_remove]
-
-                # Renamed rows stay in the file, but their obsolete locators do not.
-                self.locators = [
-                    loc for loc in self.locators if loc not in [w.locator for w in wrappers]
-                ]
-
-                # NOTE: this should actually never not be case, if not then something went majorly
-                # wrong
-                assert len(self.locators) == len(entities)
-
-                # if the file does not contain any entities anymore, delete it and return early.
-                # the pydantic validation would fail anyway to update the content
-                if len(self.locators) == 0:
-                    utils.delete_path(self.file_path)
-                    return True
-
-                setattr(current_content.root, self._type.value, entities)
-
-                with open(self.file_path, "w", encoding="utf-8") as _file:
-                    _file.write(current_content.model_dump_json(**MODEL_DUMP_OPTIONS))
-
-                for wrapper in wrappers:
-                    self.renamed_locators.pop(wrapper.locator, None)
-
-                return False
-
-    def update(self, *, wrappers: list[EntityWrapperVariant]) -> None:
-        """
-        Raises
-        ------
-        FileNotFoundError
-            If the file to be updated does not exist
-        """
-        if len(wrappers) == 0:
-            return
 
         logger.debug(f"Trying to update {self.file_path} with %s entities", len(wrappers))
 
@@ -1203,10 +1138,14 @@ class EntityFileRef:
 
         match self._type:
             case b.EntityType.MODEL_ENTITIES:
-                if len(wrappers) > 1:
+                if len(wrappers) > 1 or len(deleted) > 1:
                     raise utils.create_error(
                         "Only one wrapper to update allowed when updating single model file"
                     )
+                if deleted:
+                    self.file_path.unlink(missing_ok=True)
+                    self.locators = []
+                    return True
                 current_content = wrappers[0].entity
             case _:
                 current_content = b.BaseEntities.from_json_file(self.file_path)
@@ -1230,8 +1169,37 @@ class EntityFileRef:
                     if not entity_exists:
                         entities.append(wrapper.entity)
 
+                if deleted:
+                    entities = self._remove_entities(entities, deleted)
+                    if not entities:
+                        self.file_path.unlink(missing_ok=True)
+                        return True
                 setattr(current_content.root, self._type.value, entities)
 
-        current_content.to_json_file(self.file_path, "w", MODEL_DUMP_OPTIONS)
-
+        suffix = "" if deleted else "\n"
+        atomic_write(
+            self.file_path,
+            (current_content.model_dump_json(**MODEL_DUMP_OPTIONS) + suffix).encode(),
+        )
         logger.info("Saved %s entities to %s", len(wrappers), self.file_path)
+        return False
+
+    def _remove_entities(
+        self, entities: list[b.BaseEntityType], deleted: Sequence[EntityWrapperVariant]
+    ) -> list[b.BaseEntityType]:
+        # A renamed row stays in the file under its new locator.
+        def key(entity: b.BaseEntityType | m.ModelEntity):
+            return (
+                (entity.property, entity.name)
+                if isinstance(entity, p.PropertyValue)
+                else entity.name
+            )
+
+        removed = {key(w.entity) for w in deleted if w.locator not in self.renamed_locators}
+        kept = [entity for entity in entities if key(entity) not in removed]
+        obsolete = {w.locator for w in deleted}
+        self.locators = [locator for locator in self.locators if locator not in obsolete]
+        assert len(self.locators) == len(kept)
+        for locator in obsolete:
+            self.renamed_locators.pop(locator, None)
+        return kept

@@ -58,7 +58,7 @@ def function_solution(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "lazy", True)
     monkeypatch.setattr(factory, "_model", None)
 
-    def load(source, actual_source=None, shared=False, missing=False):
+    def load(source, actual_source=None, shared=False, missing=False, neighbour_source=None):
         transformations = [
             {"stepNo": 1, "kind": "function", "name": "Clean", "function": {"source": source}},
             {"stepNo": 2, "kind": "function", "name": "Again", "function": {"source": source}},
@@ -69,7 +69,7 @@ def function_solution(tmp_path, monkeypatch):
         if not missing:
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("def transform(df):\n    return df\n", encoding="utf-8")
-        if shared:
+        if shared or neighbour_source is not None:
             write(
                 "Model/Core/Neighbour.json",
                 {
@@ -81,7 +81,7 @@ def function_solution(tmp_path, monkeypatch):
                             "stepNo": 1,
                             "kind": "function",
                             "name": "Shared",
-                            "function": {"source": actual_source or source},
+                            "function": {"source": neighbour_source or actual_source or source},
                         }
                     ],
                 },
@@ -299,3 +299,95 @@ def test_api_function_create_rejects_collision_and_non_python_source(function_so
     response = client.post("/functions/1", json={**body, "source": "created.txt"})
     assert response.status_code == 400
     assert source.read_text(encoding="utf-8") == "# preserve"
+
+
+@pytest.mark.parametrize("stage_deletion", [False, True])
+def test_api_function_mutations_leave_other_entity_pending(function_solution, stage_deletion):
+    client, root, _ = function_solution("clean.py", shared=True)
+    neighbour = root / "Model/Core/Neighbour.json"
+    original = neighbour.read_bytes()
+    endpoint = "/entities/modelEntities/Core/Neighbour"
+    response = (
+        client.delete(endpoint)
+        if stage_deletion
+        else client.patch(endpoint, json={"description": "Pending"})
+    )
+    assert response.status_code == 200
+    pending = client.get("/model/unsaved").json()
+
+    response = client.post(
+        "/functions/1",
+        json={"stepNo": 4, "name": "New", "source": "new.py", "sourceCode": "# created"},
+    )
+    assert response.status_code == 204, response.text
+    assert (root / "Model/Core/new.py").is_file()
+    assert neighbour.read_bytes() == original
+    assert client.get("/model/unsaved").json() == pending
+
+    response = client.delete("/functions/1/4")
+    assert response.status_code == 204, response.text
+    assert not (root / "Model/Core/new.py").exists()
+    assert neighbour.read_bytes() == original
+    assert client.get("/model/unsaved").json() == pending
+    assert client.post("/model/save").status_code == 204
+    if stage_deletion:
+        assert not neighbour.exists()
+    else:
+        assert json.loads(neighbour.read_bytes())["description"] == "Pending"
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_api_function_delete_accepts_other_entities_legacy_references(function_solution, shared):
+    client, root, source = function_solution(
+        "clean.py",
+        neighbour_source="../Core/clean.py" if shared else "../shared.py",
+    )
+    legacy = root / "Model/shared.py"
+    legacy.write_text("# preserve", encoding="utf-8")
+    for step in (1, 2):
+        response = client.delete(f"/functions/1/{step}")
+        assert response.status_code == 204, response.text
+    entity = json.loads((root / "Model/Core/Customer.json").read_bytes())
+    assert [step["name"] for step in entity["transformations"]] == ["Builtin"]
+    assert source.exists() == shared
+    assert legacy.read_text(encoding="utf-8") == "# preserve"
+
+
+def test_api_function_delete_preserves_disk_reference_with_pending_edit(function_solution):
+    client, root, source = function_solution("clean.py", shared=True)
+    neighbour = root / "Model/Core/Neighbour.json"
+    original = neighbour.read_bytes()
+    assert (
+        client.patch(
+            "/entities/modelEntities/Core/Neighbour", json={"transformations": []}
+        ).status_code
+        == 200
+    )
+    for step in (1, 2):
+        response = client.delete(f"/functions/1/{step}")
+        assert response.status_code == 204, response.text
+    assert neighbour.read_bytes() == original
+    assert source.is_file()
+
+
+def test_api_function_delete_rolls_back_if_source_cannot_be_removed(function_solution, monkeypatch):
+    client, root, source = function_solution("clean.py")
+    assert client.delete("/functions/1/1").status_code == 204
+    entity = root / "Model/Core/Customer.json"
+    original = entity.read_bytes()
+    unlink = type(source).unlink
+
+    def fail_unlink(path, *args, **kwargs):
+        if path == source:
+            raise PermissionError("locked source")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(source), "unlink", fail_unlink)
+        with pytest.raises(PermissionError, match="locked source"):
+            client.delete("/functions/1/2")
+    assert entity.read_bytes() == original
+    assert client.get("/functions/1/2").status_code == 200
+    assert client.get("/model/unsaved").json()["count"] == 0
+    assert client.delete("/functions/1/2").status_code == 204
+    assert not source.exists()

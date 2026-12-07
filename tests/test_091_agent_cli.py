@@ -315,6 +315,27 @@ def test_solution_update_cli_and_api_share_validation(workspace, monkeypatch):
     assert json.loads(workspace.read_text(encoding="utf-8"))["generatorTargets"][0]["name"] == "api"
 
 
+def test_solution_update_rejects_unloadable_candidate_without_writing(workspace, monkeypatch):
+    broken = workspace.parent / "Broken"
+    broken.mkdir()
+    (broken / "Invalid.json").write_text("{}", encoding="utf-8")
+    original = workspace.read_bytes()
+    patch = {"modelPath": "Broken"}
+    rejected = run(workspace, "solution", "update", "--data", json.dumps(patch), code=2)
+    assert rejected["error"]["code"] == "validation_error"
+    assert workspace.read_bytes() == original
+
+    monkeypatch.setattr(config, "lazy", True)
+    monkeypatch.setattr(factory, "_model", None)
+    active = factory.create_model()
+    client = TestClient(create_app())
+    response = client.patch("/solution", json=patch)
+    assert response.status_code == 400, response.text
+    assert workspace.read_bytes() == original
+    assert factory.get_model() is active
+    assert client.get("/solution").json()["modelPath"] == "model"
+
+
 @pytest.mark.parametrize("entry_point", ["cli", "api"])
 def test_solution_update_preserves_path_spelling(workspace, monkeypatch, entry_point):
     original = json.loads(workspace.read_text(encoding="utf-8"))

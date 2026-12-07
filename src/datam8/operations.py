@@ -31,6 +31,7 @@ from datam8 import config, errors, factory, functions, source
 from datam8.model import EntityWrapper
 from datam8.model.model import Model, class_from_type
 from datam8.plugins.navigation import normalize_source_item
+from datam8.utils.file_safety import recover_model_save, solution_lock, staged_file
 from datam8_model import base as b
 from datam8_model import folder as f
 from datam8_model import model as m
@@ -141,8 +142,8 @@ class Batch(BaseModel):
     operations: list[Operation]
 
 
-def update_solution_file(solution_path: Path, patch: Any) -> dict[str, Any]:
-    """Validate and persist a partial solution descriptor update."""
+async def update_solution_file(solution_path: Path, patch: Any) -> Model:
+    """Load the candidate before replacing the solution descriptor."""
     if not isinstance(patch, dict) or not patch:
         raise errors.Datam8ValidationError(message="Solution update requires a non-empty object")
     if "schemaVersion" in patch or "schema_version" in patch:
@@ -150,20 +151,36 @@ def update_solution_file(solution_path: Path, patch: Any) -> dict[str, Any]:
 
     from datam8 import parser
 
-    _, original = parser.read_solution_file(solution_path)
-    data = original | patch
-    try:
-        updated = s.Solution.model_validate(data)
-    except ValidationError as err:
-        raise errors.Datam8ValidationError(
-            message="Invalid solution update",
-            details=err.errors(include_input=False, include_url=False),
-        ) from err
-    persisted = parser.dump_solution_settings(updated, data, exclude_unset=True, exclude_none=True)
-    solution_path.write_text(
-        json.dumps(persisted, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    return parser.dump_solution_settings(updated, data)
+    with solution_lock(solution_path):
+        recover_model_save(solution_path)
+        _, original = parser.read_solution_file(solution_path)
+        data = original | patch
+        try:
+            updated = s.Solution.model_validate(data)
+        except ValidationError as err:
+            raise errors.Datam8ValidationError(
+                message="Invalid solution update",
+                details=err.errors(include_input=False, include_url=False),
+            ) from err
+        persisted = parser.dump_solution_settings(
+            updated, data, exclude_unset=True, exclude_none=True
+        )
+        content = (json.dumps(persisted, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        with staged_file(solution_path, content) as candidate:
+            try:
+                updated_model = await factory.load_model_from_descriptor(candidate)
+            except (
+                errors.ModelParseError,
+                errors.EntityNotFoundError,
+                errors.PropertiesNotResolvedError,
+                ValidationError,
+                ValueError,
+            ) as err:
+                raise errors.Datam8ValidationError(
+                    message=f"Cannot load solution with the updated settings: {err}"
+                ) from err
+            candidate.replace(solution_path)
+        return updated_model
 
 
 def select_key(value: Any, segment: str | int | dict[str, Any]) -> str | int:
@@ -296,19 +313,28 @@ class ModelSession:
             items.append(row)
         return {"count": len(wrappers), "offset": offset, "items": items}
 
-    def persist(self, files=()):
-        changed, deleted = self.model.get_unsaved_entities()
-        paths = {
-            relative_file(w.source_file)
-            for w in self.model.get_entity_iterator()
-            if w.has_changed or w.is_deleted
-        }
+    def persist(self, files=(), *, locator: str | None = None, delete_source: Path | None = None):
+        wrappers = (
+            self.model.get_entities(locator)
+            if locator is not None
+            else self.model.get_entity_iterator()
+        )
+        changed, deleted, paths = [], [], set()
+        for wrapper in wrappers:
+            if wrapper.has_changed:
+                changed.append(str(wrapper.locator))
+            if wrapper.is_deleted:
+                deleted.append(str(wrapper.locator))
+            if wrapper.has_changed or wrapper.is_deleted:
+                paths.add(relative_file(wrapper.source_file))
         paths.update(relative_file(p) for p in files)
-        self.model.save()
+        if delete_source is not None:
+            paths.add(relative_file(delete_source))
+        self.model.save(locator, delete_source=delete_source)
         factory._plugin_manager = None
         return {
-            "changed": sorted(map(str, changed)),
-            "deleted": sorted(map(str, deleted)),
+            "changed": sorted(changed),
+            "deleted": sorted(deleted),
             "files": sorted(paths),
         }
 
@@ -530,12 +556,38 @@ class ModelSession:
             raise errors.Datam8ValidationError(message="Function selector is ambiguous")
         return matches[0]
 
+    def function_source_in_use(self, wrapper, transformation, path: Path) -> bool:
+        for other in self.model.modelEntities.values():
+            candidates = [other]
+            if other is not wrapper and other.has_changed and other.source_file.is_file():
+                # Another entity's pending edit will not be part of this save.
+                persisted = m.ModelEntity.from_json_file(other.source_file)
+                candidates.append(other.model_copy(update={"entity": persisted}))
+            for candidate in candidates:
+                if any(
+                    t is not transformation
+                    and t.kind == m.TransformationKind.FUNCTION
+                    and t.function is not None
+                    and functions._build_source_file_path(candidate, t) == path
+                    for t in candidate.entity.transformations
+                ):
+                    return True
+        return False
+
     def function_operation(self, op: Operation):
         assert op.locator is not None
         wrapper = self.model.get_entity_by_locator(op.locator)
         if not isinstance(wrapper.entity, m.ModelEntity):
             raise errors.Datam8ValidationError(message="Functions require a model entity")
         wrapper = cast(EntityWrapper[m.ModelEntity], wrapper)
+        if op.op in ("functions.create", "functions.delete") and any(
+            item.is_deleted and item.entity.id == wrapper.entity.id
+            for item in self.model.modelEntities.values()
+        ):
+            raise errors.Datam8Error(
+                code="conflict", message="Save the entity move before editing its functions."
+            )
+        original, was_changed = wrapper.entity, wrapper.has_changed
         if op.op == "functions.create":
             assert op.source_code is not None
             transformation = m.ModelTransformation.model_validate(op.data)
@@ -570,12 +622,14 @@ class ModelSession:
                 data["transformations"][replace_index] = transformation.model_dump(mode="json")
             validated = m.ModelEntity.model_validate(data)
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("x", encoding="utf-8") as stream:
-                stream.write(op.source_code)
+            stream = path.open("x", encoding="utf-8")
             try:
+                with stream:
+                    stream.write(op.source_code)
                 wrapper.update(**validated.model_dump())
-                return self.persist([path])
+                return self.persist([path], locator=op.locator)
             except Exception:
+                wrapper.entity, wrapper._changed = original, was_changed
                 path.unlink(missing_ok=True)
                 raise
         transformation = self.find_function(wrapper, op.step_no, op.name)
@@ -594,16 +648,13 @@ class ModelSession:
             destination = self.function_source(wrapper, candidate)
             functions.move_function(wrapper, transformation, destination, force=op.force)
             return self.persist([path, destination])
+        if path.exists() and not path.is_file():
+            raise errors.Datam8ValidationError(message="Function source is not a file")
+        used = self.function_source_in_use(wrapper, transformation, path)
         remaining = [t for t in wrapper.entity.transformations if t is not transformation]
-        wrapper.update(transformations=remaining)
-        receipt = self.persist()
-        used = any(
-            self.function_source(other, t) == path
-            for other in self.model.modelEntities.values()
-            for t in other.entity.transformations
-            if t.kind == m.TransformationKind.FUNCTION
-        )
-        if not used:
-            path.unlink(missing_ok=True)
-            receipt["files"] = sorted(set(receipt["files"]) | {relative_file(path)})
-        return receipt
+        try:
+            wrapper.update(transformations=remaining)
+            return self.persist(locator=op.locator, delete_source=None if used else path)
+        except Exception:
+            wrapper.entity, wrapper._changed = original, was_changed
+            raise
