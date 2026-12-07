@@ -52,6 +52,10 @@ and assigned ID, avoiding a follow-up read just to obtain the ID.
 Function paths resolve from the entity file and may refer to a shared `.py` file
 in a configured model or base directory. Existing absolute references can be read.
 
+Entity and folder moves check their destinations before staging changes. Saves
+remove empty directories below the configured Model or Base root and preserve
+the roots themselves, including for external paths.
+
 `create --source-file Base/Custom/Types.json` selects an existing same-type Base
 collection. The API's [target checks](backend-contract.md#entity-and-function-invariants)
 also apply here. Omitting the option preserves default placement. The eight Base

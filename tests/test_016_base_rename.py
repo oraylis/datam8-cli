@@ -245,6 +245,36 @@ def test_stale_base_file_conflicts_even_when_editing_different_rows(rename_solut
     assert stale.properties["NewSecond"].has_changed
 
 
+@pytest.mark.parametrize("filename", ["Properties.json", "Custom/Nested/Properties.json"])
+def test_delete_last_collection_keeps_external_base_root(rename_solution, filename):
+    parent = rename_solution.parent
+    root = parent / "Solution"
+    root.mkdir()
+    descriptor = rename_solution.rename(root / rename_solution.name)
+    base = parent / "Base"
+    data = json.loads(descriptor.read_bytes())
+    descriptor.write_text(
+        json.dumps({**data, "basePath": base.as_posix(), "modelPath": "../Model"}),
+        encoding="utf-8",
+    )
+    collection = base / filename
+    collection.parent.mkdir(parents=True, exist_ok=True)
+    collection.write_text(
+        json.dumps({"type": "properties", "properties": [{"name": "Mode", "displayName": "Mode"}]}),
+        encoding="utf-8",
+    )
+    (collection.parent / "Empty/Nested").mkdir(parents=True)
+    (parent / "Outside/Empty").mkdir(parents=True)
+    model = asyncio.run(factory.load_model(descriptor))
+
+    model.delete_entities("properties/Mode")
+    model.save()
+
+    assert base.is_dir()
+    assert not list(base.iterdir())
+    assert (parent / "Outside/Empty").is_dir()
+
+
 @pytest.mark.parametrize("event", ["new", "changed", "removed"])
 def test_base_rename_conflicts_after_other_model_changes_reference_set(rename_solution, event):
     root = rename_solution.parent

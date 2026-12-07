@@ -137,8 +137,8 @@ editor. Runtime configuration changes and process failure may require a restart.
   unrelated files keep their source directories in place.
   Function files move in the same save as the entity or folder metadata. Until
   save, the previous files remain readable. Saving a deleted folder also removes child functions.
-  Empty directory cleanup checks each directory after removing its children, so
-  a deleted folder does not remain solely because it contained empty subdirectories.
+  Cleanup removes empty directories below the configured Model or Base root,
+  including external roots. The roots themselves and their parents are preserved.
 - Function source paths resolve from their entity JSON directory, including
   paths such as `../Shared/normalize.py`. Existing absolute references remain
   readable. Source writes use the resolved model and base directories as their
@@ -176,8 +176,8 @@ editor. Runtime configuration changes and process failure may require a restart.
   the loaded solution descriptor changed on disk. `details.files` identifies the
   conflicting paths. Reload the solution and reapply the changes before retrying.
   Base renames and moves that rewrite references also check for changes in the
-  set of model and base JSON files. Folder moves validate the entire subtree
-  before marking any entities changed.
+  set of model and base JSON files. Single entity and folder moves validate all
+  targets before marking any entities changed. A collision preserves pending edits.
 - Function move requests stage the new path for the next `/model/save`. A source
   still referenced after the save is kept. The destination must be under the
   configured model or base directory. A move cannot replace a source

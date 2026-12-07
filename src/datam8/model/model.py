@@ -679,7 +679,7 @@ class Model:
                         (wrapper, self._prepare_entity_move(wrapper, target, force=force))
                         for wrapper, target in moves
                     ]
-                    self._validate_folder_moves(prepared, force=force)
+                    self._validate_entity_moves(prepared, force=force)
                     self._apply_entity_moves(prepared, force=force)
                     new_wrappers = [target for _, target in prepared]
 
@@ -719,7 +719,9 @@ class Model:
 
         original = cast(EntityWrapperVariant, self[_from.entityType][_from])
         moved = self._prepare_entity_move(original, _to, force=force)
-        self._apply_entity_moves([(original, moved)], force=force)
+        prepared = [(original, moved)]
+        self._validate_entity_moves(prepared, force=force)
+        self._apply_entity_moves(prepared, force=force)
         return moved
 
     def _prepare_entity_move(
@@ -806,7 +808,7 @@ class Model:
 
         return to_wrapper
 
-    def _validate_folder_moves(
+    def _validate_entity_moves(
         self, moves: Sequence[tuple[EntityWrapperVariant, EntityWrapperVariant]], *, force: bool
     ) -> None:
         source_locators = {original.locator for original, _ in moves}
@@ -1320,8 +1322,14 @@ class Model:
         # deleting the file, the containing dir is also empty
         for path in sorted(deleted_files, key=lambda path: len(path.parts), reverse=True):
             try:
-                if path.parent.exists():
-                    utils.cleanup_directory(path.parent, self.solution_root)
+                directory = path.parent.resolve()
+                root = max(
+                    (root for root in roots if directory.is_relative_to(root)),
+                    key=lambda root: len(root.parts),
+                    default=None,
+                )
+                if root is not None and directory.is_dir():
+                    utils.cleanup_directory(directory, root, preserve=roots)
             except OSError as err:
                 logger.warning("Cannot clean up empty directories around %s: %s", path, err)
 

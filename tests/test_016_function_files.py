@@ -804,6 +804,66 @@ def test_folder_move_validates_every_target_before_staging(function_solution, co
     assert not (dest / "clean.py").exists()
 
 
+@pytest.mark.parametrize("collision", ["metadata", "function", "staged_function"])
+def test_single_entity_move_preserves_pending_changes_on_collision(function_solution, collision):
+    client, root, source = function_solution("clean.py", neighbour_source="other.py")
+    (source.parent / "other.py").write_bytes(b"# neighbour")
+    model = factory._model = asyncio.run(factory.load_model(config.solution_path))
+    target = source.parent / "After"
+    target.mkdir()
+    if collision == "metadata":
+        (target / "Customer.json").write_bytes(b"# appeared after load")
+    elif collision == "function":
+        (target / "clean.py").write_bytes(b"# existing source")
+    else:
+        staged = client.post("/functions/2/1/move", json={"newPath": "After/clean.py"})
+        assert staged.status_code == 204, staged.text
+    model.modelEntities["Core/Neighbour"].update(displayName="Existing edit")
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    locators = set(model.modelEntities)
+    pending = model.get_unsaved_entities()
+
+    response = client.post(
+        "/entities/move-single",
+        json={"from": "modelEntities/Core/Customer", "to": "modelEntities/Core/After/Customer"},
+    )
+
+    assert response.status_code == 409, response.text
+    assert set(model.modelEntities) == locators
+    assert model.get_unsaved_entities() == pending
+    assert model.modelEntities["Core/Neighbour"].entity.displayName == "Existing edit"
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize("layout", ["internal", "relative", "absolute"])
+def test_delete_last_entity_keeps_configured_model_root(function_solution, layout):
+    client, initial_root, _ = function_solution("scripts/clean.py", folder="Core/Deep")
+    model_root = initial_root / "Model"
+    settings = json.loads(config.solution_path.read_bytes())
+    if layout != "internal":
+        solution_root = initial_root / "Solution"
+        solution_root.mkdir()
+        descriptor = config.solution_path.rename(solution_root / "Functions.dm8s")
+        settings["modelPath"] = "../Model" if layout == "relative" else model_root.as_posix()
+        settings["basePath"] = "../Base"
+        descriptor.write_text(json.dumps(settings), encoding="utf-8")
+        config.set_solution(descriptor)
+        factory._model = asyncio.run(factory.load_model(descriptor))
+        client = TestClient(create_app())
+    (model_root / "Core/Deep/Empty/Nested").mkdir(parents=True)
+    unrelated = initial_root / "Unrelated"
+    unrelated.mkdir()
+    unrelated_file = unrelated / "keep.txt"
+    unrelated_file.write_bytes(b"preserve")
+
+    response = client.delete("/entities/modelEntities/Core/Deep/Customer")
+    assert response.status_code == 200, response.text
+    assert client.post("/model/save").status_code == 204
+    assert model_root.is_dir()
+    assert not list(model_root.iterdir())
+    assert unrelated_file.read_bytes() == b"preserve"
+
+
 @pytest.mark.parametrize(
     "relative",
     [
