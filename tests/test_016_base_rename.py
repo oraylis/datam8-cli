@@ -245,6 +245,74 @@ def test_stale_base_file_conflicts_even_when_editing_different_rows(rename_solut
     assert stale.properties["NewSecond"].has_changed
 
 
+@pytest.mark.parametrize("event", ["new", "changed", "removed"])
+def test_base_rename_conflicts_after_other_model_changes_reference_set(rename_solution, event):
+    root = rename_solution.parent
+    prop = root / "Base/Properties.json"
+    prop.write_text(
+        json.dumps(
+            {
+                "type": "properties",
+                "properties": [{"name": "Mode", "displayName": "Mode"}],
+            }
+        )
+    )
+    (root / "Base/PropertyValues.json").write_text(
+        json.dumps(
+            {
+                "type": "propertyValues",
+                "propertyValues": [{"property": "Mode", "name": "Original"}],
+            }
+        )
+    )
+    new_entity = {
+        "id": 1,
+        "name": "Customer",
+        "sources": [],
+        "transformations": [],
+        "relationships": [],
+        "attributes": [
+            {
+                "ordinalNumber": 1,
+                "name": "Id",
+                "attributeType": "ID",
+                "dataType": {"type": "int", "nullable": False},
+                "dateAdded": "2026-01-01T00:00:00Z",
+            }
+        ],
+    }
+    (root / "Base/Zones.json").write_text(
+        json.dumps(
+            {
+                "type": "zones",
+                "zones": [{"name": "Core", "targetName": "core", "displayName": "Core"}],
+            }
+        )
+    )
+    entity = root / "Model/Core/Customer.json"
+    entity.parent.mkdir()
+    if event != "new":
+        entity.write_text(json.dumps(new_entity))
+    first = asyncio.run(factory.load_model(rename_solution))
+    stale = asyncio.run(factory.load_model(rename_solution))
+    properties = [{"property": "Mode", "value": "Original"}]
+    if event == "new":
+        first.add_entity("modelEntities/Core/Customer", {**new_entity, "properties": properties})
+    elif event == "changed":
+        first.modelEntities["Core/Customer"].update(properties=properties)
+    else:
+        first.delete_entities("modelEntities/Core/Customer")
+    first.save()
+    before = {path: path.read_bytes() for path in root.rglob("*.json")}
+    stale.rename_entity("properties/Mode", "Renamed")
+    with pytest.raises(Datam8Error) as error:
+        stale.save()
+    assert error.value.code == "conflict"
+    assert error.value.details["files"] == [str(entity)]
+    assert stale.properties["Renamed"].has_changed
+    assert {path: path.read_bytes() for path in root.rglob("*.json")} == before
+
+
 @pytest.mark.parametrize("failure", [OSError, InterruptedSave], ids=["write-error", "interrupted"])
 def test_model_save_restores_files_after_partial_rename(rename_solution, monkeypatch, failure):
     root = rename_solution.parent

@@ -115,7 +115,7 @@ editor. Runtime configuration changes and process failure may require a restart.
 - `PUT /entities/{locator}` accepts an optional `sourceFile` query parameter for
   Attribute Types, Data Types, Data Sources, Data Source Types, Data Products,
   Zones, Properties and Property Values. It selects the existing collection JSON
-  to append to when `/model/save` runs. The path is relative to the solution
+  to append to when `/model/save` runs. Relative paths start at the solution
   directory and must resolve inside its configured Base directory, refer to an
   existing JSON file, and contain the same entity type as the locator. Invalid
   targets return 400 before changing model state. Without `sourceFile`, creation
@@ -139,19 +139,24 @@ editor. Runtime configuration changes and process failure may require a restart.
   save, the previous files remain readable. Saving a deleted folder also removes child functions.
   Empty directory cleanup checks each directory after removing its children, so
   a deleted folder does not remain solely because it contained empty subdirectories.
-- Function source paths are relative to their model entity. Absolute/drive-qualified
-  paths, traversal, empty segments and symlink escapes are rejected.
+- Function source paths resolve from their entity JSON directory, including
+  paths such as `../Shared/normalize.py`. Existing absolute references remain
+  readable. Source writes use the resolved model and base directories as their
+  boundary, including when those directories are configured outside the solution.
 - `POST /functions/{modelEntityId}` accepts `{ "stepNo": 1, "name": "Clean",
   "source": "clean.py", "sourceCode": "..." }`; it creates the transformation and
   source file, or converts a matching non-function step in place, then persists the
-  selected entity. Sources must be relative `.py` paths inside the entity directory, and an
-  existing file is never overwritten.
+  selected entity. New sources must be relative `.py` paths within the model or
+  base directory. An existing file is never overwritten.
 - `DELETE /functions/{modelEntityId}/{stepNo|name}` removes the selected transformation,
   persists that entity and deletes its local source file only when no remaining function
   references it. Reference checks recognize legacy paths. Pending changes to other
   entities remain unsaved.
 - `GET /solution`, the solution in `GET /solution/full`, and the `PATCH /solution`
   response preserve the path strings stored in the `.dm8s` file.
+- Solution creation accepts internal, parent-relative and absolute settings paths.
+  Relative paths use the descriptor directory. Initialization uses existing base
+  metadata as supplied and leaves existing plugin, template and output directories intact.
 - `PATCH /solution` merges a partial update into the descriptor and validates the whole
   result, including loading the candidate model, before replacing the descriptor.
   A supplied `generatorTargets` list replaces the existing list.
@@ -170,11 +175,15 @@ editor. Runtime configuration changes and process failure may require a restart.
 - A save or Function write returns `409` (`conflict`) when an affected file or
   the loaded solution descriptor changed on disk. `details.files` identifies the
   conflicting paths. Reload the solution and reapply the changes before retrying.
+  Base renames and moves that rewrite references also check for changes in the
+  set of model and base JSON files. Folder moves validate the entire subtree
+  before marking any entities changed.
 - Function move requests stage the new path for the next `/model/save`. A source
   still referenced after the save is kept. The destination must be under the
   configured model or base directory. A move cannot replace a source
   that another function still uses. Function source updates replace the file
-  atomically and leave pending model changes unsaved.
+  atomically and leave pending model changes unsaved. Save a pending Function
+  move before updating its source. That update otherwise returns `409`.
 - Clean generation rejects output paths that could replace the solution or its
   model, base, plugin, diagram, generator source or Git directories. Dedicated
   internal and external output directories are supported. Each payload must write

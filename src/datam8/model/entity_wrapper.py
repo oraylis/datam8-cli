@@ -132,7 +132,7 @@ def id_equals[T: b.BaseEntityType](id: int) -> Callable[[EntityWrapper[T]], bool
         assert hasattr(wrapper.entity, "id"), (
             f"EntityType '{wrapper.locator.entityType}' does not provide an id"
         )
-        return wrapper.entity.id == id
+        return not wrapper.is_deleted and wrapper.entity.id == id
 
     return filter_on_id
 
@@ -478,7 +478,7 @@ class EntityWrapper[T: b.BaseEntityType](BaseModel):
         self.entity = new_entity
         self._changed = True
 
-    def update_references(self, from_: Locator, to_: Locator) -> None:
+    def update_references(self, from_: Locator, to_: Locator) -> bool:
         """
         Update references of a specific locator to point to another Locator.
 
@@ -491,7 +491,7 @@ class EntityWrapper[T: b.BaseEntityType](BaseModel):
             if `to_` does not point to an entity or if `from_` and `to_` have different types.
         """
         if from_ == self.locator or to_ == self.locator:
-            return
+            return False
 
         if to_.entityName is None:
             raise ValueError(f"Can only update references pointing to entities, not to: {to_}")
@@ -504,6 +504,7 @@ class EntityWrapper[T: b.BaseEntityType](BaseModel):
                 f"Can only update references with a loator of the same type: from {from_} vs to {to_}"
             )
 
+        changed = False
         # check what type of entity was moved/renamed and update this wrapper accordingly
         match b.EntityType(from_.entityType):
             case b.EntityType.PROPERTIES | b.EntityType.PROPERTY_VALUES as t:
@@ -523,39 +524,42 @@ class EntityWrapper[T: b.BaseEntityType](BaseModel):
                         prop.value = new_name
 
                 if _update_properties(self.entity, comparison_, set_):
-                    self._changed = True
+                    changed = True
                     self.resolved = False
 
             case b.EntityType.ATTRIBUTE_TYPES if isinstance(self.entity, m.ModelEntity):
                 for attr in self.entity.attributes:
                     if attr.attributeType == from_.entityName:
                         attr.attributeType = new_name
-                        self._changed = True
+                        changed = True
 
             case b.EntityType.DATA_TYPES if isinstance(self.entity, m.ModelEntity):
                 for attr in self.entity.attributes:
                     if attr.dataType.type == from_.entityName:
                         attr.dataType.type = new_name
-                        self._changed = True
+                        changed = True
                 for src in self.entity.sources:
                     for map in src.mapping or []:
                         if map.sourceDataType is None:
                             continue
                         if map.sourceDataType.type == from_.entityName:
                             map.sourceDataType.type = new_name
-                            self._changed = True
+                            changed = True
 
             case b.EntityType.DATA_SOURCES if isinstance(self.entity, m.ModelEntity):
                 for src in self.entity.sources:
                     if isinstance(src, m.ExternalModelSource):
                         if src.dataSource == from_.entityName:
                             src.dataSource = new_name
-                            self._changed = True
+                            changed = True
 
             case b.EntityType.DATA_SOURCE_TYPES if isinstance(self.entity, ds.DataSource):
                 if self.entity.type == from_.entityName:
                     self.entity.type = new_name
-                    self._changed = True
+                    changed = True
+
+        self._changed |= changed
+        return changed
 
 
 class IModel(Protocol):

@@ -33,6 +33,7 @@ from pydantic import BaseModel, SkipValidation
 
 from datam8 import logging
 from datam8.model import EntityWrapper, Locator
+from datam8.utils import relative_path
 from datam8.utils.file_safety import atomic_write
 from datam8_model import model as m
 
@@ -165,6 +166,15 @@ def source_paths(wrapper: EntityWrapper[m.ModelEntity]) -> Iterator[Path]:
             yield _build_source_file_path(wrapper, transformation)
 
 
+def move_destination(
+    wrapper: EntityWrapper[m.ModelEntity], transformation: m.ModelTransformation, path: str
+) -> Path:
+    candidate = transformation.model_copy(deep=True)
+    assert candidate.function is not None
+    candidate.function.source = path
+    return _build_source_file_path(wrapper, candidate)
+
+
 def stage_function_move(
     wrapper: EntityWrapper[m.ModelEntity],
     transformation: m.ModelTransformation,
@@ -184,7 +194,7 @@ def stage_function_move(
             wrapper._function_moves[destination] = original
         else:
             wrapper._function_moves.pop(destination, None)
-    transformation.function.source = destination.relative_to(directory, walk_up=True).as_posix()
+    transformation.function.source = relative_path(destination, directory).as_posix()
     wrapper._changed = True
 
 

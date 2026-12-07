@@ -262,7 +262,7 @@ async def render_payload(
 
     template_loader = jinja2.FileSystemLoader([_config.template_path, config.solution_folder_path])
     template_env = jinja2.Environment(loader=template_loader, undefined=jinja2.StrictUndefined)
-    template_path = _config.target.sourcePath / payload.template_path
+    template_path = payload.template_path
 
     try:
         template = template_env.get_template(template_path.as_posix())
@@ -349,7 +349,7 @@ async def render_template(
         file_name, _, line_no, _ = errors.extract_details(err)
         logger.error(
             "Template '%s' threw error during rendering at line %s: %s",
-            Path(file_name).relative_to(config.solution_folder_path),
+            file_name,
             line_no,
             err,
         )
@@ -401,11 +401,11 @@ class GeneratorConfig:
 
     @property
     def module_path(self) -> Path:
-        return config.solution_folder_path / self.target.sourcePath / "__modules"
+        return self.template_path / "__modules"
 
     @property
     def template_path(self) -> Path:
-        return config.solution_folder_path / self.target.sourcePath
+        return config.resolve_solution_path(self.target.sourcePath)
 
     @property
     def output_path(self) -> Path:

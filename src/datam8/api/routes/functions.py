@@ -49,7 +49,8 @@ async def get_all_functions() -> MultiItemResponse[functions.Function]:
     repo = factory.get_model().modelEntities
 
     for wrapper in repo.values():
-        funcs.extend(functions.get_functions(wrapper))
+        if not wrapper.is_deleted:
+            funcs.extend(functions.get_functions(wrapper))
 
     return MultiItemResponse.from_list(funcs)
 
@@ -191,7 +192,7 @@ def _move_function(
 ) -> None:
     wrapper, func = _get_wrapper_function(modelEntityId, step_no_or_name)
     directory = wrapper.source_file.parent.resolve()
-    destination = (directory / new_path).resolve()
+    destination = functions.move_destination(wrapper, func.transformation, new_path.as_posix())
     if destination != func.source_file_path:
         factory.get_model().stage_function_move(
             wrapper,

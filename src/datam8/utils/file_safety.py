@@ -127,12 +127,13 @@ def _read_file(path: Path) -> bytes | None:
 
 
 def _model_roots(solution: Path) -> tuple[Path, Path]:
+    from datam8.config import resolve_solution_path
     from datam8.parser import read_solution_file
 
     settings, _ = read_solution_file(solution)
     return (
-        (solution.parent / settings.basePath).resolve(),
-        (solution.parent / settings.modelPath).resolve(),
+        resolve_solution_path(settings.basePath, root=solution.parent),
+        resolve_solution_path(settings.modelPath, root=solution.parent),
     )
 
 

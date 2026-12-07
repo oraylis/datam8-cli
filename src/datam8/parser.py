@@ -73,18 +73,21 @@ async def parse_full_solution_async(solution_path: pathlib.Path, /) -> Model:
 
     content = solution_path.read_bytes()
     solution, data = read_solution_file(solution_path, content=content)
+    root = solution_path.absolute().parent
+    model_path = config.resolve_solution_path(solution.modelPath, root=root)
+    base_path = config.resolve_solution_path(solution.basePath, root=root)
     fingerprints: dict[pathlib.Path, Fingerprint] = {}
     # Await every worker before restoring/changing workspace-global paths, even
     # when one parser fails. Otherwise a failed switch could leave a worker
     # reading the next workspace's configuration.
     with futures.ThreadPoolExecutor() as executor:
         worker_model = executor.submit(
-            __parse_model_entities, solution.modelPath, executor=executor, fingerprints=fingerprints
+            __parse_model_entities, model_path, executor=executor, fingerprints=fingerprints
         )
         worker_base = executor.submit(
             __parse_base_entities,
-            solution.basePath,
-            solution.modelPath,
+            base_path,
+            model_path,
             executor=executor,
             fingerprints=fingerprints,
         )
@@ -160,7 +163,7 @@ def __parse_model_entities(
 
     logger.debug(f"Scanning {path} for model entities")
 
-    directory = config.solution_folder_path / path
+    directory = path
     model_files = [
         file for file in directory.glob("**/*.json") if not file.match(".properties.json")
     ]
@@ -233,8 +236,8 @@ def __parse_base_entities(
     logger.debug(f"Scanning {model_path} for folder entities")
 
     base_files = [
-        *(config.solution_folder_path / base_path).glob("**/*.json"),
-        *(config.solution_folder_path / model_path).glob("**/.properties.json"),
+        *base_path.glob("**/*.json"),
+        *model_path.glob("**/.properties.json"),
     ]
 
     _executor = executor or futures.ThreadPoolExecutor()
@@ -268,15 +271,11 @@ def __parse_base_entities(
                         pathlib.Path(entity_type.value, getattr(entity, "property"), locator_path)  # noqa: B009
                     )
                 case b.EntityType.FOLDERS:
-                    directory = config.solution_folder_path / model_path
-                    if rel_path.is_relative_to(directory):
-                        parents = rel_path.parent.relative_to(directory).parent
-                        locator_path = pathlib.Path(entity_type.value) / parents / locator_path
-                    else:
-                        locator_path = (
-                            rel_path.parents[1].relative_to(config.solution_folder_path)
-                            / locator_path
-                        )
+                    directory = model_path if rel_path.is_relative_to(model_path) else base_path
+                    parents = rel_path.parent.relative_to(directory)
+                    if directory == model_path:
+                        parents = parents.parent
+                    locator_path = pathlib.Path(entity_type.value) / parents / locator_path
 
             base_entities[entity_type].append(
                 wrap_base_entity(

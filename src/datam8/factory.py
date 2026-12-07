@@ -247,8 +247,7 @@ def create_undefined_folders(_model: model.Model, /):
                 continue
 
             source_file_path = pathlib.Path(
-                config.solution_folder_path,
-                _model.solution.modelPath,
+                _model.model_roots[1],
                 *ploc.folders,
                 ploc.entityName,
                 ".properties.json",

@@ -62,14 +62,21 @@ def function_solution(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "lazy", True)
     monkeypatch.setattr(factory, "_model", None)
 
-    def load(source, actual_source=None, shared=False, missing=False, neighbour_source=None):
+    def load(
+        source,
+        actual_source=None,
+        shared=False,
+        missing=False,
+        neighbour_source=None,
+        folder="Core",
+    ):
         transformations = [
             {"stepNo": 1, "kind": "function", "name": "Clean", "function": {"source": source}},
             {"stepNo": 2, "kind": "function", "name": "Again", "function": {"source": source}},
             {"stepNo": 3, "kind": "builtin", "name": "Builtin"},
         ]
-        write("Model/Core/Customer.json", {**entity, "transformations": transformations})
-        file = (root / "Model/Core" / (actual_source or source)).resolve()
+        write(f"Model/{folder}/Customer.json", {**entity, "transformations": transformations})
+        file = (root / "Model" / folder / (actual_source or source)).resolve()
         if not missing:
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("def transform(df):\n    return df\n", encoding="utf-8")
@@ -673,7 +680,9 @@ def test_save_conflicts_do_not_touch_any_affected_files(function_solution, kind)
 
 
 @pytest.mark.parametrize("absolute", [True, False])
-def test_model_save_with_external_solution_paths(function_solution, tmp_path_factory, absolute):
+def test_model_save_with_external_solution_paths(
+    function_solution, tmp_path_factory, monkeypatch, absolute
+):
     _, root, source = function_solution("clean.py")
     external = tmp_path_factory.mktemp("external-model")
     target_model = (root / "Model").rename(external / "Model")
@@ -686,9 +695,180 @@ def test_model_save_with_external_solution_paths(function_solution, tmp_path_fac
     config.solution_path.write_text(json.dumps(descriptor), encoding="utf-8")
     model = asyncio.run(factory.load_model(config.solution_path))
     model.move_entities("modelEntities/Core/Customer", "modelEntities/Core/Archive/Customer")
-    original = (target_model / source.relative_to(root / "Model")).read_bytes()
+    moved = target_model / "Core/Archive/clean.py"
+    old = target_model / source.relative_to(root / "Model")
+    original = old.read_bytes()
+    original_json = old.with_name("Customer.json").read_bytes()
+    create = EntityFileRef.create
+
+    def interrupt(self, **kwargs):
+        create(self, **kwargs)
+        if self.file_path.parent == moved.parent:
+            assert moved.read_bytes() == original
+            raise InterruptedFunctionSave
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EntityFileRef, "create", interrupt)
+        with pytest.raises(InterruptedFunctionSave):
+            model.save()
+    model = asyncio.run(factory.load_model(config.solution_path))
+    assert old.read_bytes() == original
+    assert old.with_name("Customer.json").read_bytes() == original_json
+    assert not moved.exists()
+    model.move_entities("modelEntities/Core/Customer", "modelEntities/Core/Archive/Customer")
     model.save()
-    assert (target_model / "Core/Archive/clean.py").read_bytes() == original
+    assert moved.read_bytes() == original
     assert asyncio.run(factory.load_model(config.solution_path)).has_locator(
         "modelEntities/Core/Archive/Customer"
     )
+
+
+@pytest.mark.parametrize("operation", ["function", "entity", "folder"])
+def test_api_update_rejects_pending_move_of_shared_source(function_solution, operation):
+    location = "Core/Before" if operation == "folder" else "Core"
+    client, root, source = function_solution(
+        "clean.py",
+        folder=location,
+        neighbour_source="../" + location + "/clean.py",
+    )
+    initial = source.read_bytes()
+    if operation == "function":
+        target = source.with_name("moved.py")
+        response = client.post("/functions/1/1/move", json={"newPath": target.name})
+    else:
+        target = root / "Model/Core/After/clean.py"
+        origin = "Core/Before/" if operation == "folder" else "Core/Customer"
+        dest = "Core/After/" if operation == "folder" else "Core/After/Customer"
+        response = client.post(
+            "/entities/move",
+            json={"from": f"modelEntities/{origin}", "to": f"modelEntities/{dest}"},
+        )
+    assert response.is_success, response.text
+    pending = factory.get_model().get_unsaved_entities()
+    denied = client.post("/functions/1/1", json={"sourceCode": "# new"})
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["code"] == "conflict"
+    assert source.read_bytes() == initial
+    assert not target.exists()
+    assert factory.get_model().get_unsaved_entities() == pending
+    assert client.post("/model/save").status_code == 204
+    assert client.post("/functions/1/1", json={"sourceCode": "# new"}).status_code == 204
+    assert target.read_bytes() == b"# new"
+    assert source.read_bytes() == initial
+
+
+@pytest.mark.parametrize("collision", ["locator", "metadata", "function", "staged_function"])
+def test_folder_move_validates_every_target_before_staging(function_solution, collision):
+    client, root, source = function_solution(
+        "clean.py", folder="Core/Before", neighbour_source="other.py"
+    )
+    model_dir = root / "Model/Core"
+    second = model_dir / "Neighbour.json"
+    second.rename(model_dir / "Before/Neighbour.json")
+    (model_dir / "Before/other.py").write_bytes(b"# other")
+    dest = model_dir / "After"
+    dest.mkdir()
+    if collision == "locator":
+        data = json.loads((model_dir / "Before/Neighbour.json").read_bytes())
+        (dest / "Neighbour.json").write_text(json.dumps({**data, "id": 3}), encoding="utf-8")
+    elif collision == "function":
+        (dest / "other.py").write_bytes(b"# occupied")
+    elif collision == "staged_function":
+        data = json.loads((model_dir / "Before/Neighbour.json").read_bytes())
+        (model_dir / "Outside.json").write_text(
+            json.dumps({**data, "id": 3, "name": "Outside"}), encoding="utf-8"
+        )
+        (model_dir / "other.py").write_bytes(b"# outside")
+    model = factory._model = asyncio.run(factory.load_model(config.solution_path))
+    if collision == "metadata":
+        (dest / "Neighbour.json").write_bytes(b"# arrived after loading")
+    if collision == "staged_function":
+        assert (
+            client.post("/functions/3/1/move", json={"newPath": "After/other.py"}).status_code
+            == 204
+        )
+    model.modelEntities["Core/Before/Customer"].update(displayName="Pending")
+    pending = model.get_unsaved_entities()
+    response = client.post(
+        "/entities/move",
+        json={"from": "modelEntities/Core/Before/", "to": "modelEntities/Core/After/"},
+    )
+    assert response.status_code == 409, response.text
+    assert model.get_unsaved_entities() == pending
+    assert model.has_locator("modelEntities/Core/Before/Neighbour")
+    assert model.has_locator("modelEntities/Core/Before/Customer")
+    assert client.post("/model/save").status_code == 204
+    assert json.loads(source.with_name("Customer.json").read_bytes())["displayName"] == "Pending"
+    assert source.is_file()
+    assert not (dest / "Customer.json").exists()
+    assert not (dest / "clean.py").exists()
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "normalize.py",
+        "functions/normalize.py",
+        "./normalize.py",
+        "../Shared/normalize.py",
+        "../../Shared/normalize.py",
+    ],
+)
+def test_api_function_paths_share_resolution_across_lifecycle(function_solution, relative):
+    client, root, _ = function_solution("clean.py", folder="Core/Sub")
+    directory = root / "Model/Core/Sub"
+    target = (directory / relative).resolve()
+    created = client.post(
+        "/functions/1",
+        json={"stepNo": 4, "name": "New", "source": relative, "sourceCode": "# new"},
+    )
+    assert created.status_code == 204, created.text
+    assert target.read_bytes() == b"# new"
+    assert client.get("/functions/1/4").json()["item"]["source_code"] == "# new"
+    assert len(client.get("/functions/1").json()["items"]) == 3
+    assert client.post("/functions/1/4", json={"sourceCode": "# changed"}).status_code == 204
+    assert target.read_bytes() == b"# changed"
+    assert (
+        client.post("/functions/1/4/move", json={"newPath": "../../Shared/moved.py"}).status_code
+        == 204
+    )
+    assert client.post("/model/save").status_code == 204
+    new = root / "Model/Shared/moved.py"
+    assert new.read_bytes() == b"# changed"
+    assert client.delete("/functions/1/4").status_code == 204
+    assert new.read_bytes() == b"# changed"
+    assert len(client.get("/functions/1").json()["items"]) == 2
+
+
+def test_function_links_follow_real_path_boundaries(function_solution):
+    client, root, source = function_solution("clean.py")
+    outside = root / "external.py"
+    outside.write_bytes(b"# external")
+    try:
+        source.with_name("internal-link.py").symlink_to(source)
+        source.with_name("external-link.py").symlink_to(outside)
+    except OSError as err:
+        pytest.skip(f"Cannot create symlink: {err}")
+    wrapper = factory.get_model().modelEntities["Core/Customer"]
+    for step, name in [(0, "internal-link.py"), (1, "external-link.py")]:
+        wrapper.entity.transformations[step].function.source = name
+    assert client.get("/functions/1/1").json()["item"]["source_code"] == source.read_text()
+    assert client.post("/functions/1/1", json={"sourceCode": "# internal"}).status_code == 204
+    assert source.read_bytes() == b"# internal"
+    assert client.get("/functions/1/2").json()["item"]["source_code"] == "# external"
+    assert client.post("/functions/1/2", json={"sourceCode": "# denied"}).status_code == 400
+    denied = client.post("/functions/1/1/move", json={"newPath": "external-link.py", "force": True})
+    assert denied.status_code == 400, denied.text
+    assert outside.read_bytes() == b"# external"
+    assert client.delete("/functions/1/2").status_code == 204
+    assert outside.read_bytes() == b"# external"
+
+
+def test_absolute_legacy_reference_remains_readable(function_solution, tmp_path_factory):
+    source = tmp_path_factory.mktemp("legacy") / "absolute.py"
+    client, _, _ = function_solution(source.as_posix())
+    code = source.read_bytes()
+    assert client.get("/functions/1/1").json()["item"]["source_code"] == source.read_text()
+    assert client.post("/functions/1/1", json={"sourceCode": "# invalid"}).status_code == 400
+    assert client.delete("/functions/1/1").status_code == 204
+    assert source.read_bytes() == code

@@ -20,7 +20,7 @@ import sys
 from importlib import machinery, util
 from types import ModuleType
 
-from datam8 import config, errors, logging, utils
+from datam8 import errors, logging, utils
 
 logger = logging.getLogger(__name__)
 
@@ -56,13 +56,11 @@ def enable_target_modules(module_path: pathlib.Path) -> None:
     -------
     None
         Computed return value."""
-    logger.info(
-        "Enable importing from target %s",
-        module_path.absolute().relative_to(config.solution_folder_path),
-    )
+    module_path = module_path.resolve()
+    logger.info("Enable importing from target %s", module_path)
 
-    if module_path not in TargetModuleFinder._path:
-        TargetModuleFinder._path.append(module_path.absolute().as_posix())
+    if module_path.as_posix() not in TargetModuleFinder._path:
+        TargetModuleFinder._path.append(module_path.as_posix())
 
     if TargetModuleFinder not in sys.meta_path:
         sys.meta_path.append(TargetModuleFinder)
@@ -121,7 +119,7 @@ def load_module(path: pathlib.Path, module_name: str) -> ModuleType:
     ------
     Exception
         Raised when validation or runtime execution fails."""
-    logger.debug(f"Loaded module {path.relative_to(config.solution_folder_path)}")
+    logger.debug("Loading module %s", path)
 
     if path.is_dir():
         path = path / "__init__.py"

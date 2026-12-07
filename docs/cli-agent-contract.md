@@ -47,6 +47,11 @@ returning full entities. All model changes are saved before success is returned.
 Model-entity create, clone and import also return a compact `item` with locator
 and assigned ID, avoiding a follow-up read just to obtain the ID.
 
+`sourceFile` and receipt file paths are relative to the solution, including
+`../` for external files. Files on a different Windows drive use absolute paths.
+Function paths resolve from the entity file and may refer to a shared `.py` file
+in a configured model or base directory. Existing absolute references can be read.
+
 `create --source-file Base/Custom/Types.json` selects an existing same-type Base
 collection. The API's [target checks](backend-contract.md#entity-and-function-invariants)
 also apply here. Omitting the option preserves default placement. The eight Base

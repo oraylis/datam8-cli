@@ -56,6 +56,14 @@ logger = logging.getLogger(__name__)
 capture_cli_errors: ContextVar[bool] = ContextVar("capture_cli_errors", default=False)
 
 
+def relative_path(path: Path, root: Path) -> Path:
+    try:
+        return path.relative_to(root, walk_up=True)
+    except ValueError:
+        # Windows paths on different drives have no relative spelling.
+        return path
+
+
 def create_error(err: Exception | str, /, status_code: int = 500, exit_code: int = 1) -> Exception:
     if config.mode == config.RunMode.API:
         import fastapi
