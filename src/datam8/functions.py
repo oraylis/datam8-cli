@@ -26,8 +26,9 @@ well as reading and writing of the corresponding source files.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, SkipValidation
 
@@ -36,6 +37,9 @@ from datam8.model import EntityWrapper, Locator
 from datam8.utils import relative_path
 from datam8.utils.file_safety import atomic_write
 from datam8_model import model as m
+
+if TYPE_CHECKING:
+    from datam8.model import Model
 
 __all__ = ["get_functions", "get_function", "update_function", "Function"]
 logger = logging.getLogger(__name__)
@@ -138,32 +142,40 @@ def update_function(
     /,
     step_no_or_name: int | str,
     content: str,
+    *,
+    model: Model | None = None,
 ) -> None:
-    """
-    Update the source code of a transformation function of a model entity.
+    """Update a model Function through its owning model.
 
-    The updated source code is written back to the function's source file.
-
-    Parameters
-    ----------
-    wrapper : `EntityWrapper[ModelEntity]`
-        The wrapper of the entity owning the function.
-    step_no : `int | None`
-        The step number of the transformation. At least `step_no` or `name` must be provided.
-    content : `str`
-        The new source code of the function.
-    name : `str | None`, optional
-        The name of the transformation function.
+    The active factory model is used by default. Pass the owning model
+    explicitly when working with an independently loaded solution.
     """
-    func = get_function(wrapper, step_no_or_name)
-    func.source_code = content
-    func.to_path(_build_source_file_path(wrapper, func.transformation))
+    if model is None:
+        from datam8.factory import get_model
+
+        model = get_model()
+    model.update_function(wrapper, step_no_or_name, content)
 
 
 def source_paths(wrapper: EntityWrapper[m.ModelEntity]) -> Iterator[Path]:
     for transformation in wrapper.entity.transformations:
         if transformation.kind == m.TransformationKind.FUNCTION and transformation.function:
             yield _build_source_file_path(wrapper, transformation)
+
+
+def persisted_source_paths(file: Path) -> Iterator[Path]:
+    wrapper = EntityWrapper[m.ModelEntity](
+        entity=m.ModelEntity.from_json_file(file),
+        locator=Locator.from_path("modelEntities"),
+        source_file=file,
+    )
+    return source_paths(wrapper)
+
+
+def pending_moves(wrapper: EntityWrapper[m.ModelEntity]) -> Iterator[tuple[Path, Path]]:
+    for target in source_paths(wrapper):
+        if (source := wrapper._function_moves.get(target)) is not None:
+            yield target, source
 
 
 def move_destination(
@@ -196,6 +208,34 @@ def stage_function_move(
             wrapper._function_moves.pop(destination, None)
     transformation.function.source = relative_path(destination, directory).as_posix()
     wrapper._changed = True
+
+
+def stage_entity_functions(
+    wrapper: EntityWrapper[m.ModelEntity],
+    destination_directory: Path,
+    *,
+    check_destination: Callable[[Path], None],
+    force: bool,
+) -> None:
+    """Rebase references on a prepared entity and stage copies of its local sources."""
+    source_directory = wrapper.source_file.parent.resolve()
+    for transformation in wrapper.entity.transformations:
+        if transformation.kind != m.TransformationKind.FUNCTION or not transformation.function:
+            continue
+        source = _build_source_file_path(wrapper, transformation)
+        destination = source
+        if source.is_relative_to(source_directory):
+            destination = (destination_directory / source.relative_to(source_directory)).resolve()
+        if source != destination:
+            check_destination(destination)
+        stage_function_move(
+            wrapper,
+            transformation,
+            source,
+            destination,
+            directory=destination_directory,
+            force=force,
+        )
 
 
 class Function(BaseModel):
@@ -245,7 +285,7 @@ class Function(BaseModel):
 
     def to_path(self, path: Path) -> None:
         """
-        Write the source code of the function to a file.
+        Export the source text to a file. Use `update_function` for model sources.
 
         Parameters
         ----------

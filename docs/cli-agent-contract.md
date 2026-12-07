@@ -105,9 +105,16 @@ contain the zero-based `index`, `op` and mutation receipt.
 
 On the first execution failure the process stops with a nonzero exit code and
 returns `results` for completed operations, `failedIndex` and `error`. Earlier
-saves remain in place. There is no rollback or file transaction; a failing
-filesystem operation can itself have partial effects. Unexecuted operations do
-not run. Each following CLI invocation reloads persisted state.
+saves remain in place. Each model save journals its own affected files and
+restores them if that save fails. An interrupted save is recovered on the next
+load of the same solution. The batch has no transaction covering all commands.
+Unexecuted operations do not run. Each following CLI invocation reloads
+persisted state.
+
+Locking uses the resolved `.dm8s` path and the local system temporary directory.
+Use one descriptor for concurrent DataM8 operations on writable Model and Base
+directories. Nested descriptors resolve configured paths from their own
+directory, including parent-relative and absolute paths.
 
 Additional operation arguments use these JSON names:
 

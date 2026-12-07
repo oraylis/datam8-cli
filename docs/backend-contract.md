@@ -170,8 +170,16 @@ editor. Runtime configuration changes and process failure may require a restart.
   no surviving entity uses. Missing files are tolerated; shared files, sources
   outside the entity directory and unrelated files are retained. Rename/move copies
   count as surviving entities. Only empty directories are removed afterwards.
-- Model saves restore the affected files after a failed write. An interrupted
-  save is recovered when the solution is next loaded.
+- One model save journals its affected JSON and Function files. A write failure
+  restores those files. Loading the same descriptor recovers an interrupted save
+  from its journal, using the configured Model and Base roots. Directory cleanup
+  runs after the save has committed.
+- The lock coordinates DataM8 processes on the same host when they use the same
+  resolved descriptor and system temporary directory. Concurrent writes to shared
+  Model or Base directories through different descriptors are unsupported.
+  Nested descriptors resolve relative paths from their own directories and can
+  reference shared files. File fingerprints detect changes before a save.
+  External editors can still write independently of the lock.
 - A save or Function write returns `409` (`conflict`) when an affected file or
   the loaded solution descriptor changed on disk. `details.files` identifies the
   conflicting paths. Reload the solution and reapply the changes before retrying.
@@ -184,15 +192,36 @@ editor. Runtime configuration changes and process failure may require a restart.
   that another function still uses. Function source updates replace the file
   atomically and leave pending model changes unsaved. Save a pending Function
   move before updating its source. That update otherwise returns `409`.
+  A normal `POST /model/reload` also returns `409` while a move is pending.
+  `POST /model/reload?force=true` discards it.
+- `POST /model/generate` reads the active in-memory model. With a pending Function
+  move, `get_function()` reads the old source and reports the staged destination.
+  Payloads that open the new path on disk need the move saved first. The desktop
+  generator invokes the CLI and uses the persisted model.
 - Clean generation rejects output paths that could replace the solution or its
   model, base, plugin, diagram, generator source or Git directories. Dedicated
   internal and external output directories are supported. Each payload must write
   within its output directory, including when clean generation is disabled.
-- Desktop function source creation, update, move and deletion use the Function API.
-  Existing direct or legacy source files cause a conflict without overwriting
-  content or committing the transformation change.
+- Existing direct or legacy source files cause a create conflict. The existing
+  contents and transformation stay as they were.
 - Built-in plugin IDs use `builtin:*`, for example `builtin:SQLServer`.
 - Preview requires the plugin capability `previewData`.
+
+### Frontend compatibility
+
+`useEntityState.onSubmit` saves dirty Function code before saving entity
+metadata. If the rename editor has already staged a Function move, that order
+produces a conflict. Flush the code edit before requesting the move, or complete
+`/model/save` after the move before submitting the code update. Surface the
+backend conflict message and keep the draft available for retry. The desktop
+legacy file fallback should require HTTP `404` for a missing source. Matching
+general error text such as `source file` can also pick up validation failures.
+
+Generation from the UI should wait for pending moves to be saved when the target
+reads source paths directly. Saving also ensures that desktop generation picks up
+the rename. For Python callers, `datam8.functions.update_function()` uses the
+active model by default. Pass `model=` for a wrapper from a separately loaded
+solution. `Function.to_path()` exports source text to a caller-selected path.
 
 ## Source import and refresh
 

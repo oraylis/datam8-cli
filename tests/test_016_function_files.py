@@ -1,15 +1,17 @@
 import asyncio
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from datam8 import config, factory
+from datam8 import config, factory, functions, generate
 from datam8.api.app import create_app
 from datam8.errors import Datam8Error
 from datam8.model.model import EntityFileRef
 from datam8.operations import ModelSession, Operation
+from datam8.utils import importer
 
 
 @pytest.fixture
@@ -932,3 +934,71 @@ def test_absolute_legacy_reference_remains_readable(function_solution, tmp_path_
     assert client.post("/functions/1/1", json={"sourceCode": "# invalid"}).status_code == 400
     assert client.delete("/functions/1/1").status_code == 204
     assert source.read_bytes() == code
+
+
+def test_python_function_update_uses_owning_model_and_detects_conflicts(function_solution):
+    _, root, source = function_solution("clean.py")
+    active = factory.get_model()
+    functions.update_function(active.modelEntities["Core/Customer"], 1, "# active")
+    assert source.read_bytes() == b"# active"
+
+    subsolution = root / "Subsolution/Child.dm8s"
+    subsolution.parent.mkdir()
+    settings = json.loads(config.solution_path.read_bytes())
+    settings.update(basePath="../Base", modelPath="../Submodel")
+    subsolution.write_text(json.dumps(settings), encoding="utf-8")
+    shutil.copytree(root / "Model", root / "Submodel")
+    submodel = asyncio.run(factory.load_model(subsolution))
+    wrapper = submodel.modelEntities["Core/Customer"]
+    child_source = wrapper.source_file.with_name(source.name)
+
+    with pytest.raises(Datam8Error, match="wrapper from the selected model"):
+        functions.update_function(wrapper, 1, "# wrong model")
+    assert child_source.read_bytes() == b"# active"
+    functions.update_function(wrapper, 1, "# child", model=submodel)
+    assert child_source.read_bytes() == b"# child"
+    assert source.read_bytes() == b"# active"
+    child_source.write_bytes(b"# external edit")
+    with pytest.raises(Datam8Error) as error:
+        functions.update_function(wrapper, 1, "# would overwrite", model=submodel)
+    assert error.value.code == "conflict"
+    assert child_source.read_bytes() == b"# external edit"
+
+
+def test_pending_move_is_readable_during_generation_and_discarded_on_reload(
+    function_solution, monkeypatch
+):
+    client, root, source = function_solution("clean.py")
+    target = source.with_name("moved.py")
+    modules = root / "Generate/__modules"
+    modules.mkdir(parents=True)
+    (modules / "pending_function_payload.py").write_text(
+        "from pathlib import Path\n"
+        "from datam8.functions import get_function\n"
+        "from datam8.generate import BasePayload, register_payload\n"
+        "@register_payload('function.j2')\n"
+        "def pending_function(model, cache):\n"
+        "    function = get_function(model.modelEntities['Core/Customer'], 1)\n"
+        "    return [BasePayload((function.source_file_path.name, function.source_code), "
+        "Path('function.txt'))]\n",
+        encoding="utf-8",
+    )
+    (modules.parent / "function.j2").write_text("{{ data[0] }}\n{{ data[1] }}", encoding="utf-8")
+    monkeypatch.setattr(generate, "payload_functions", {})
+
+    assert client.post("/functions/1/1/move", json={"newPath": target.name}).status_code == 204
+    try:
+        generated = client.post("/model/generate", json={"target": "test"})
+    finally:
+        importer.clear_workspace_modules()
+    assert generated.status_code == 200, generated.text
+    assert (root / "Output/function.txt").read_text(encoding="utf-8") == (
+        target.name + "\n" + source.read_text(encoding="utf-8")
+    )
+    assert not target.exists()
+    assert client.post("/model/reload").status_code == 409
+    assert client.post("/model/reload?force=true").status_code == 200
+    assert not factory.get_model().get_unsaved_entities()[0]
+    saved = client.get("/functions/1/1").json()["item"]
+    assert Path(saved["source_file_path"]) == source
+    assert source.is_file() and not target.exists()
