@@ -553,9 +553,18 @@ class Model:
                 message="sourceFile requires a Base collection type."
             )
         base = self.model_roots[0]
-        target = config.resolve_solution_path(Path(source_file), root=self.solution_root)
+        requested = Path(source_file)
+        target = next(
+            (
+                path.resolve()
+                for path in base.rglob("*.json")
+                if requested in (path, utils.relative_path(path, self.solution_root))
+            ),
+            None,
+        )
         if (
-            not target.is_relative_to(base)
+            target is None
+            or not target.is_relative_to(base)
             or target.suffix.lower() != ".json"
             or not target.is_file()
         ):

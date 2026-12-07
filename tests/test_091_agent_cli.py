@@ -276,6 +276,21 @@ def test_external_cli_and_api_receipts(tmp_path, monkeypatch, absolute):
         )
     )
     assert cli("show", "zones/Raw")["item"]["sourceFile"] == "../shared/Base/Zones.json"
+    base_file = base / "Zones.json"
+    placement = base_file.as_posix() if absolute else "../shared/Base/Zones.json"
+    base_create = cli(
+        "create",
+        "zones/Other",
+        "--source-file",
+        placement,
+        "--data",
+        '{"targetName":"other","displayName":"Other"}',
+    )
+    assert base_create["files"] == ["../shared/Base/Zones.json"]
+    assert [zone["name"] for zone in json.loads(base_file.read_bytes())["zones"]] == [
+        "Raw",
+        "Other",
+    ]
     locator = "modelEntities/Raw/Group/Customer"
     customer = model / "Raw/Group/Customer.json"
     path = "../shared/Model/Raw/Group/Customer.json"
