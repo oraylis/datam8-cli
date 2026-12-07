@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from datam8 import config, factory
 from datam8.api.app import create_app
+from datam8.errors import Datam8Error
 from datam8.model import Locator
 from datam8.model.model import EntityFileRef
 
@@ -217,6 +218,31 @@ def test_base_move_to_different_folder_still_changes_source(rename_solution):
 
 class InterruptedSave(BaseException):
     """Simulate interruption without running the normal write-error rollback."""
+
+
+def test_stale_base_file_conflicts_even_when_editing_different_rows(rename_solution):
+    base = rename_solution.parent / "Base/Properties.json"
+    base.write_text(
+        json.dumps(
+            {
+                "type": "properties",
+                "properties": [{"name": name, "displayName": name} for name in ("First", "Second")],
+            }
+        ),
+        encoding="utf-8",
+    )
+    first = asyncio.run(factory.load_model(rename_solution))
+    stale = asyncio.run(factory.load_model(rename_solution))
+    first.rename_entity("properties/First", "NewFirst")
+    first.save()
+    before = base.read_bytes()
+    stale.rename_entity("properties/Second", "NewSecond")
+    with pytest.raises(Datam8Error) as error:
+        stale.save()
+    assert error.value.code == "conflict"
+    assert error.value.details["files"] == [str(base)]
+    assert base.read_bytes() == before
+    assert stale.properties["NewSecond"].has_changed
 
 
 @pytest.mark.parametrize("failure", [OSError, InterruptedSave], ids=["write-error", "interrupted"])

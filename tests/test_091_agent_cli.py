@@ -211,6 +211,41 @@ def test_cli_and_api_updates_persist_the_same_payload(workspace):
     assert run(workspace, "show", "dataTypes/int")["item"]["data"]["displayName"] == "API"
 
 
+def test_api_save_detects_write_from_separate_cli_process(workspace, monkeypatch):
+    locator = "modelEntities/Raw/Customer"
+    run(workspace, "create", locator, "--data", json.dumps(entity_data()))
+    monkeypatch.setattr(factory, "_model", None)
+    factory.create_model()
+    client = TestClient(create_app())
+    assert (
+        client.patch(f"/entities/{locator}", json={"displayName": "API pending"}).status_code == 200
+    )
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "datam8",
+            "update",
+            locator,
+            "-s",
+            str(workspace),
+            "--data",
+            json.dumps({"displayName": "CLI saved"}),
+            "--json",
+        ],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert json.loads(process.stdout)["ok"]
+    response = client.post("/model/save")
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "conflict"
+    entity = factory.get_model().modelEntities["Raw/Customer"]
+    assert json.loads(entity.source_file.read_bytes())["displayName"] == "CLI saved"
+    assert entity.has_changed and entity.entity.displayName == "API pending"
+
+
 def test_process_json_stdout_exit_codes_and_schema(workspace):
     env = {
         **os.environ,

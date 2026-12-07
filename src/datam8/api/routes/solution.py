@@ -67,7 +67,7 @@ async def update_solution(body: dict[str, Any]) -> JSONResponse:
     if changed or deleted:
         raise HTTPException(status_code=409, detail="Save or discard pending model changes first")
 
-    factory._model = await update_solution_file(config.solution_path, body)
+    factory._model = await update_solution_file(config.solution_path, body, loaded_model=model_)
     factory._plugin_manager = None
     return JSONResponse(factory.get_model().solution_settings)
 

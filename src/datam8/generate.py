@@ -34,7 +34,7 @@ import jinja2
 
 from datam8 import config, errors, logging, model, utils
 from datam8.utils import cache, importer
-from datam8.utils.file_safety import solution_lock
+from datam8.utils.file_safety import absolute_path, solution_lock, validate_clean_output
 from datam8_model.solution import GeneratorTarget
 
 logger = logging.getLogger(__name__)
@@ -87,13 +87,29 @@ def __generate_output_unsafe(
     /,
     _config: GeneratorConfig,
 ) -> Path:
+    clean_destination = None
+    if _config.clean_output:
+        root = config.solution_folder_path.resolve()
+        solution = model.solution
+        protected = [
+            root / path
+            for path in (
+                solution.modelPath,
+                solution.basePath,
+                solution.pluginsPath,
+                solution.diagramPath,
+            )
+            if path is not None
+        ]
+        protected.extend(root / target.sourcePath for target in solution.generatorTargets)
+        clean_destination = validate_clean_output(_config.output_path, root, protected)
     importer.enable_target_modules(_config.module_path)
     modules = importer.load_modules(_config.module_path)
 
     logger.info(f"Loaded {len(modules)} modules with {len(payload_functions)} payload(s)")
 
-    if _config.clean_output:
-        _render_clean_output(model, _config)
+    if clean_destination is not None:
+        _render_clean_output(model, _config, clean_destination)
     else:
         if not _config.output_path.exists():
             utils.mkdir(_config.output_path, recursive=True)
@@ -101,8 +117,7 @@ def __generate_output_unsafe(
     return _config.output_path
 
 
-def _render_clean_output(model: model.Model, config_: GeneratorConfig) -> None:
-    output = config_.output_path.resolve()
+def _render_clean_output(model: model.Model, config_: GeneratorConfig, output: Path) -> None:
     with solution_lock(output):
         output.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(mkdtemp(prefix=".datam8-output-", dir=output.parent))
@@ -276,7 +291,10 @@ async def render_payload(
         if result is not None
     ]
 
-    if len(results) > 0:
+    for result in results:
+        if isinstance(result, errors.Datam8ValidationError):
+            raise result
+    if results:
         return Exception(results)
 
     logger.info(f"Rendered template {payload.template_path} from payload {payload.name}")
@@ -309,12 +327,20 @@ async def render_template(
     -------
     None | Exception
         Computed return value."""
-    _output_path = _config.output_path / output_path
+    output_root = _config.output_path.resolve()
+    requested = _config.output_path / output_path
+    _output_path = _resolve_payload_path(requested, output_root)
     if _config.staging_path is not None:
-        relative = Path(os.path.abspath(_output_path)).relative_to(
-            Path(os.path.abspath(_config.output_path))
+        lexical = absolute_path(requested)
+        lexical_root = absolute_path(_config.output_path)
+        relative = (
+            lexical.relative_to(lexical_root)
+            if lexical.is_relative_to(lexical_root)
+            else _output_path.relative_to(output_root)
         )
-        _output_path = _config.staging_path / relative
+        _output_path = _resolve_payload_path(
+            _config.staging_path / relative, _config.staging_path.resolve()
+        )
     logger.debug(f"[{payload_name}] Write output {template.filename} -> {_output_path}")
 
     try:
@@ -336,6 +362,13 @@ async def render_template(
         file.write(output)
 
     return None
+
+
+def _resolve_payload_path(path: Path, root: Path) -> Path:
+    resolved = path.resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise errors.Datam8ValidationError(message=f"Payload output is outside {root}: {path}")
+    return resolved
 
 
 @dataclasses.dataclass

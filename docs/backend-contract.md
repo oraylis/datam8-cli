@@ -135,8 +135,8 @@ editor. Runtime configuration changes and process failure may require a restart.
   destination. Save metadata under the current name before requesting a rename.
   Saving removes obsolete metadata files and cleans up empty source directories;
   unrelated files keep their source directories in place.
-  Function-directory moves are preflighted and rolled back if
-  the model move fails. Saving a deleted folder also removes child functions.
+  Function files move in the same save as the entity or folder metadata. Until
+  save, the previous files remain readable. Saving a deleted folder also removes child functions.
   Empty directory cleanup checks each directory after removing its children, so
   a deleted folder does not remain solely because it contained empty subdirectories.
 - Function source paths are relative to their model entity. Absolute/drive-qualified
@@ -167,6 +167,18 @@ editor. Runtime configuration changes and process failure may require a restart.
   count as surviving entities. Only empty directories are removed afterwards.
 - Model saves restore the affected files after a failed write. An interrupted
   save is recovered when the solution is next loaded.
+- A save or Function write returns `409` (`conflict`) when an affected file or
+  the loaded solution descriptor changed on disk. `details.files` identifies the
+  conflicting paths. Reload the solution and reapply the changes before retrying.
+- Function move requests stage the new path for the next `/model/save`. A source
+  still referenced after the save is kept. The destination must be under the
+  configured model or base directory. A move cannot replace a source
+  that another function still uses. Function source updates replace the file
+  atomically and leave pending model changes unsaved.
+- Clean generation rejects output paths that could replace the solution or its
+  model, base, plugin, diagram, generator source or Git directories. Dedicated
+  internal and external output directories are supported. Each payload must write
+  within its output directory, including when clean generation is disabled.
 - Desktop function source creation, update, move and deletion use the Function API.
   Existing direct or legacy source files cause a conflict without overwriting
   content or committing the transformation change.

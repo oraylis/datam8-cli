@@ -31,7 +31,13 @@ from datam8 import config, errors, factory, functions, source
 from datam8.model import EntityWrapper
 from datam8.model.model import Model, class_from_type
 from datam8.plugins.navigation import normalize_source_item
-from datam8.utils.file_safety import recover_model_save, solution_lock, staged_file
+from datam8.utils.file_safety import (
+    check_fingerprints,
+    fingerprint,
+    recover_model_save,
+    solution_lock,
+    staged_file,
+)
 from datam8_model import base as b
 from datam8_model import folder as f
 from datam8_model import model as m
@@ -142,7 +148,9 @@ class Batch(BaseModel):
     operations: list[Operation]
 
 
-async def update_solution_file(solution_path: Path, patch: Any) -> Model:
+async def update_solution_file(
+    solution_path: Path, patch: Any, *, loaded_model: Model | None = None
+) -> Model:
     """Load the candidate before replacing the solution descriptor."""
     if not isinstance(patch, dict) or not patch:
         raise errors.Datam8ValidationError(message="Solution update requires a non-empty object")
@@ -153,7 +161,11 @@ async def update_solution_file(solution_path: Path, patch: Any) -> Model:
 
     with solution_lock(solution_path):
         recover_model_save(solution_path)
-        _, original = parser.read_solution_file(solution_path)
+        if loaded_model is not None:
+            loaded_model.check_files()
+        original_content = solution_path.read_bytes()
+        original_fingerprint = fingerprint(solution_path, original_content)
+        _, original = parser.read_solution_file(solution_path, content=original_content)
         data = original | patch
         try:
             updated = s.Solution.model_validate(data)
@@ -179,7 +191,9 @@ async def update_solution_file(solution_path: Path, patch: Any) -> Model:
                 raise errors.Datam8ValidationError(
                     message=f"Cannot load solution with the updated settings: {err}"
                 ) from err
+            check_fingerprints({solution_path: original_fingerprint})
             candidate.replace(solution_path)
+        updated_model.bind_descriptor(solution_path, content=content)
         return updated_model
 
 
@@ -313,7 +327,14 @@ class ModelSession:
             items.append(row)
         return {"count": len(wrappers), "offset": offset, "items": items}
 
-    def persist(self, files=(), *, locator: str | None = None, delete_source: Path | None = None):
+    def persist(
+        self,
+        files=(),
+        *,
+        locator: str | None = None,
+        delete_source: Path | None = None,
+        create_source: tuple[Path, bytes] | None = None,
+    ):
         wrappers = (
             self.model.get_entities(locator)
             if locator is not None
@@ -328,9 +349,9 @@ class ModelSession:
             if wrapper.has_changed or wrapper.is_deleted:
                 paths.add(relative_file(wrapper.source_file))
         paths.update(relative_file(p) for p in files)
-        if delete_source is not None:
+        self.model.save(locator, delete_source=delete_source, create_source=create_source)
+        if delete_source is not None and not delete_source.exists():
             paths.add(relative_file(delete_source))
-        self.model.save(locator, delete_source=delete_source)
         factory._plugin_manager = None
         return {
             "changed": sorted(changed),
@@ -556,24 +577,6 @@ class ModelSession:
             raise errors.Datam8ValidationError(message="Function selector is ambiguous")
         return matches[0]
 
-    def function_source_in_use(self, wrapper, transformation, path: Path) -> bool:
-        for other in self.model.modelEntities.values():
-            candidates = [other]
-            if other is not wrapper and other.has_changed and other.source_file.is_file():
-                # Another entity's pending edit will not be part of this save.
-                persisted = m.ModelEntity.from_json_file(other.source_file)
-                candidates.append(other.model_copy(update={"entity": persisted}))
-            for candidate in candidates:
-                if any(
-                    t is not transformation
-                    and t.kind == m.TransformationKind.FUNCTION
-                    and t.function is not None
-                    and functions._build_source_file_path(candidate, t) == path
-                    for t in candidate.entity.transformations
-                ):
-                    return True
-        return False
-
     def function_operation(self, op: Operation):
         assert op.locator is not None
         wrapper = self.model.get_entity_by_locator(op.locator)
@@ -613,7 +616,7 @@ class ModelSession:
                         message="Transformation stepNo or name already exists"
                     )
             path = self.function_source(wrapper, transformation)
-            if path.exists():
+            if path.exists() or path in wrapper._function_moves:
                 raise FileExistsError("Function source already exists")
             data = wrapper.entity.model_dump(mode="json")
             if replace_index is None:
@@ -621,16 +624,13 @@ class ModelSession:
             else:
                 data["transformations"][replace_index] = transformation.model_dump(mode="json")
             validated = m.ModelEntity.model_validate(data)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            stream = path.open("x", encoding="utf-8")
             try:
-                with stream:
-                    stream.write(op.source_code)
                 wrapper.update(**validated.model_dump())
-                return self.persist([path], locator=op.locator)
+                return self.persist(
+                    [path], locator=op.locator, create_source=(path, op.source_code.encode("utf-8"))
+                )
             except Exception:
                 wrapper.entity, wrapper._changed = original, was_changed
-                path.unlink(missing_ok=True)
                 raise
         transformation = self.find_function(wrapper, op.step_no, op.name)
         path = self.function_source(wrapper, transformation)
@@ -638,23 +638,40 @@ class ModelSession:
             assert op.source_code is not None
             key = op.step_no if op.step_no is not None else op.name
             assert key is not None
-            functions.update_function(wrapper, key, op.source_code)
-            return self.persist([path])
+            written = self.model.update_function(wrapper, key, op.source_code)
+            return {"changed": [], "deleted": [], "files": [relative_file(written)]}
         if op.op == "functions.move":
             assert op.new_path is not None
             candidate = transformation.model_copy(deep=True)
             assert candidate.function is not None
             candidate.function.source = op.new_path
             destination = self.function_source(wrapper, candidate)
-            functions.move_function(wrapper, transformation, destination, force=op.force)
-            return self.persist([path, destination])
+            if path == destination:
+                return {"changed": [], "deleted": [], "files": []}
+            previous = wrapper.model_copy(deep=True)
+            try:
+                self.model.stage_function_move(
+                    wrapper,
+                    transformation,
+                    path,
+                    destination,
+                    directory=wrapper.source_file.parent.resolve(),
+                    force=op.force,
+                )
+                return self.persist([path, destination], locator=op.locator)
+            except Exception:
+                wrapper.entity, wrapper._changed = previous.entity, was_changed
+                wrapper._function_moves = previous._function_moves
+                raise
         if path.exists() and not path.is_file():
             raise errors.Datam8ValidationError(message="Function source is not a file")
-        used = self.function_source_in_use(wrapper, transformation, path)
+        original_source = wrapper._function_moves.get(path, path)
+        if not original_source.is_relative_to(wrapper.source_file.parent.resolve()):
+            original_source = None
         remaining = [t for t in wrapper.entity.transformations if t is not transformation]
         try:
             wrapper.update(transformations=remaining)
-            return self.persist(locator=op.locator, delete_source=None if used else path)
+            return self.persist(locator=op.locator, delete_source=original_source)
         except Exception:
             wrapper.entity, wrapper._changed = original, was_changed
             raise

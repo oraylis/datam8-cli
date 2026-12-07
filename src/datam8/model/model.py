@@ -21,13 +21,22 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from copy import copy
 from pathlib import Path
+from stat import S_IMODE
 from threading import Lock
-from typing import Annotated, Any, overload
+from typing import Annotated, Any, cast, overload
 
 from pydantic import ConfigDict, Field, ValidationError
 
 from datam8 import config, errors, functions, logging, opts, utils
-from datam8.utils.file_safety import atomic_write, model_save_files
+from datam8.utils.file_safety import (
+    Fingerprint,
+    atomic_write,
+    check_fingerprints,
+    fingerprint,
+    model_save_files,
+    require_recovered_save,
+    solution_lock,
+)
 from datam8.utils.ids import generate_entity_id, validate_entity_id
 from datam8_model import attribute as a
 from datam8_model import base as b
@@ -160,6 +169,8 @@ class Model:
 
         self._model_files: dict[Path, EntityFileRef] = {}
         """Internal dictionary to allow easy mapping of files and their entities"""
+        self._fingerprints: dict[Path, Fingerprint] = {}
+        self._descriptor: Path | None = None
 
         self.validate_entity_ids()
         self._used_entity_ids = {
@@ -208,6 +219,11 @@ class Model:
                 )
 
             self._model_files[_wrapper.source_file].locators.append(_wrapper.locator)
+
+        for wrapper in self.modelEntities.values():
+            for path in functions.source_paths(wrapper):
+                if path not in self._fingerprints:
+                    self._fingerprints[path] = fingerprint(path)
 
     def update_file_reference(
         self, *, _type: b.EntityType, file_path: Path, locators: list[Locator] | None = None
@@ -685,6 +701,7 @@ class Model:
                     # moving a single entity into a folder
                     new_locator = to_locator.clone()
                     new_locator.entityName = name
+                    new_wrappers = [self.move_entity(from_locator, new_locator, force=force)]
 
                 case str(), str():
                     # move a single entity to a specific new loator, could also be a rename
@@ -759,15 +776,30 @@ class Model:
 
         # in case the moved objects has transformations, also move those, relative paths will be
         # updated to reflect the new source file location
-        if _type == b.EntityType.MODEL_ENTITIES:
-            # prepares and validate what functions are to be moved
-            functions_to_move = functions.prepare_function_moves(
-                to_wrapper,  # type: ignore[ty:invalid-argument-type]
-                new_source_file.parent,
-                source_file_overwrite=new_source_file,
-            )
-        else:
-            functions_to_move = None
+        if isinstance(to_wrapper.entity, m.ModelEntity):
+            function_wrapper = cast(EntityWrapper[m.ModelEntity], to_wrapper)
+            source_directory = to_wrapper.source_file.parent.resolve()
+            destination_directory = new_source_file.parent.resolve()
+            for transformation in function_wrapper.entity.transformations:
+                if (
+                    transformation.kind != m.TransformationKind.FUNCTION
+                    or not transformation.function
+                ):
+                    continue
+                source = functions._build_source_file_path(function_wrapper, transformation)
+                destination = source
+                if source.is_relative_to(source_directory):
+                    destination = (
+                        destination_directory / source.relative_to(source_directory)
+                    ).resolve()
+                self.stage_function_move(
+                    function_wrapper,
+                    transformation,
+                    source,
+                    destination,
+                    directory=destination_directory,
+                    force=force,
+                )
 
         to_wrapper.reset(new_locator, source_file=new_source_file)
         to_wrapper._changed = True
@@ -797,15 +829,6 @@ class Model:
         if needs_reference_updates:
             for wrapper in self.get_entity_iterator():
                 wrapper.update_references(_from, new_locator)
-
-        # After everything was done correctly, move any transformation function if there are any
-        # actually executes the prepared moves
-        if functions_to_move is not None:
-            functions.move_functions(
-                to_wrapper,  # type: ignore[ty:invalid-argument-type]
-                to_wrapper.source_file.parent,
-                to_move=functions_to_move,
-            )
 
         logger.info(f"Moved entity {_from} to {_to}")
 
@@ -931,49 +954,152 @@ class Model:
 
         return found_locators
 
-    def save(self, locator: str | None = None, /, *, delete_source: Path | None = None) -> None:
-        """
-        Saves the current state of the model or a specific entity to the corresponding json file.
-        """
+    def bind_descriptor(self, path: Path, *, content: bytes | None = None) -> None:
+        if self._descriptor is not None:
+            self._fingerprints.pop(self._descriptor, None)
+        self._descriptor = path.absolute()
+        self._fingerprints[self._descriptor] = fingerprint(path, content)
+
+    def check_files(self, paths: Sequence[Path] = (), *, absent: Path | None = None) -> None:
+        expected = {}
+        if self._descriptor is not None:
+            expected.update(
+                (path.absolute(), self._fingerprints.get(path.absolute()))
+                for path in [self._descriptor, *paths]
+            )
+        if absent is not None:
+            expected[absent.absolute()] = None
+        check_fingerprints(expected)
+
+    def stage_function_move(
+        self,
+        wrapper: EntityWrapper[m.ModelEntity],
+        transformation: m.ModelTransformation,
+        source: Path,
+        destination: Path,
+        *,
+        directory: Path,
+        force: bool,
+    ) -> None:
+        if source != destination:
+            descriptor, roots = self._save_paths()
+            if destination.suffix.lower() in {".json", ".dm8s"} or destination.is_dir():
+                raise errors.Datam8ValidationError(
+                    message=f"Invalid destination for a function source: {destination}"
+                )
+            if destination == descriptor.resolve() or not any(
+                destination.is_relative_to(root) for root in roots
+            ):
+                raise errors.Datam8ValidationError(
+                    message=f"Function destination is outside the configured model and base paths: {destination}"
+                )
+        functions.stage_function_move(
+            wrapper, transformation, source, destination, directory=directory, force=force
+        )
+        if (
+            force
+            and destination in wrapper._function_moves
+            and destination not in self._fingerprints
+        ):
+            self._fingerprints[destination] = fingerprint(destination)
+
+    def update_function(
+        self, wrapper: EntityWrapper[m.ModelEntity], selector: int | str, content: str
+    ) -> Path:
+        descriptor, _ = self._save_paths()
+        with solution_lock(descriptor):
+            require_recovered_save(descriptor)
+            transformation = functions.find_transformation(wrapper, selector)
+            source = functions._build_source_file_path(wrapper, transformation)
+            path = wrapper._function_moves.get(source, source)
+            self.check_files([wrapper.source_file, path])
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            data = content.encode("utf-8")
+            atomic_write(path, data)
+            self._fingerprints[path] = fingerprint(path, data)
+        return path
+
+    def _save_paths(self) -> tuple[Path, tuple[Path, Path]]:
+        root = config.solution_folder_path.resolve()
+        descriptor = self._descriptor or config.solution_path
+        if descriptor.parent.resolve() != root or (
+            not descriptor.is_file() and self._descriptor is None
+        ):
+            # Library callers can construct a Model without a descriptor on disk.
+            descriptor = root / ".in-memory-model"
+        return descriptor, (
+            (root / self.solution.basePath).resolve(),
+            (root / self.solution.modelPath).resolve(),
+        )
+
+    def _persisted_function_paths(self, file: Path):
+        wrapper = EntityWrapper[m.ModelEntity](
+            entity=m.ModelEntity.from_json_file(file),
+            locator=Locator.from_path(b.EntityType.MODEL_ENTITIES.value),
+            source_file=file,
+        )
+        return functions.source_paths(wrapper)
+
+    def _retained_function_paths(
+        self, changed: set[Locator], deleted: set[Locator], model_root: Path
+    ) -> set[Path]:
+        replaced_files = {
+            wrapper.source_file.resolve()
+            for wrapper in self.modelEntities.values()
+            if wrapper.locator in changed or wrapper.locator in deleted
+        }
+        paths = {
+            path
+            for file in model_root.rglob("*.json")
+            if file.name != ".properties.json" and file.resolve() not in replaced_files
+            for path in self._persisted_function_paths(file)
+        }
+        for wrapper in self.modelEntities.values():
+            if wrapper.is_deleted:
+                continue
+            for path in functions.source_paths(wrapper):
+                if wrapper.locator not in changed:
+                    paths.add(path)
+                    paths.add(wrapper._function_moves.get(path, path))
+                elif path not in wrapper._function_moves:
+                    paths.add(path)
+        return paths
+
+    def save(
+        self,
+        locator: str | None = None,
+        /,
+        *,
+        delete_source: Path | None = None,
+        create_source: tuple[Path, bytes] | None = None,
+    ) -> None:
+        # Keep file operations together with the affected metadata.
         self.validate_entity_ids()
-        changed_wrappers = [
-            w
-            for w in self.get_entities(locator or ROOT_LOCATOR)
-            if w.has_changed and not w.is_deleted
-        ]
-        deleted_wrappers = [w for w in self.get_entities(locator or ROOT_LOCATOR) if w.is_deleted]
+        wrappers = self.get_entities(locator or ROOT_LOCATOR)
+        changed_wrappers = [w for w in wrappers if w.has_changed and not w.is_deleted]
+        deleted_wrappers = [w for w in wrappers if w.is_deleted]
 
         no_of_changes = len(changed_wrappers)
         no_of_deletions = len(deleted_wrappers)
-
         if no_of_changes == 0 and no_of_deletions == 0:
             logger.info("Nothing has changed")
             return
 
-        deleted_functions: set[Path] = {delete_source} if delete_source is not None else set()
-        if any(isinstance(w.entity, m.ModelEntity) for w in deleted_wrappers):
-            deleted_locators = {w.locator for w in deleted_wrappers}
-            retained_ids = {
-                w.entity.id
-                for w in self.modelEntities.values()
-                if w.locator not in deleted_locators
+        if locator is not None:
+            selected = {w.locator for w in wrappers}
+            remaining = {
+                w.entity.id: w.locator for w in self.modelEntities.values() if not w.is_deleted
             }
-            retained_functions: set[Path] = set()
-            for wrapper in self.modelEntities.values():
-                for transformation in wrapper.entity.transformations:
-                    if (
-                        transformation.kind != m.TransformationKind.FUNCTION
-                        or transformation.function is None
-                    ):
-                        continue
-                    source = functions._build_source_file_path(wrapper, transformation)
-                    if wrapper.locator not in deleted_locators:
-                        retained_functions.add(source)
-                    elif wrapper.entity.id not in retained_ids and source.is_relative_to(
-                        wrapper.source_file.parent.resolve()
-                    ):
-                        deleted_functions.add(source)
-            deleted_functions.difference_update(retained_functions)
+            if any(
+                w.is_deleted
+                and w.entity.id in remaining
+                and (w.locator in selected) != (remaining[w.entity.id] in selected)
+                for w in self.modelEntities.values()
+            ):
+                raise errors.Datam8Error(
+                    code="conflict", message="Save the entire model to commit the entity move."
+                )
 
         # group change entities by file to minimize disk operations
         file_to_wrappers: dict[Path, dict[str, list[EntityWrapperVariant]]] = {}
@@ -997,40 +1123,95 @@ class Model:
 
         deleted_files: list[Path] = []
         saved_refs: dict[Path, EntityFileRef] = {}
-        root = config.solution_folder_path.resolve()
-        descriptor = config.solution_path
-        if descriptor.parent.resolve() != root or not descriptor.is_file():
-            # Library callers can construct a Model without a descriptor on disk.
-            descriptor = root / ".in-memory-model"
-        roots = (
-            (root / self.solution.basePath).resolve(),
-            (root / self.solution.modelPath).resolve(),
-        )
-        with model_save_files(descriptor, [*file_to_wrappers, *deleted_functions], roots=roots):
-            for path, wrappers in file_to_wrappers.items():
-                # Defer the changes to file references and dirty flags until the save commits.
-                file_ref = copy(self._model_files[path])
-                file_ref.renamed_locators = file_ref.renamed_locators.copy()
-                if path.exists():
-                    if file_ref.update(wrappers=wrappers["changed"], deleted=wrappers["deleted"]):
-                        deleted_files.append(path)
-                else:
-                    file_ref.create(wrappers=wrappers["changed"])
-                saved_refs[path] = file_ref
+        descriptor, roots = self._save_paths()
+        with solution_lock(descriptor):
+            require_recovered_save(descriptor)
+            self.check_files(list(file_to_wrappers))
+            moves: dict[Path, Path] = {}
+            deleted_functions = {delete_source} if delete_source is not None else set()
+            for wrapper in changed_wrappers:
+                if isinstance(wrapper.entity, m.ModelEntity):
+                    for target in functions.source_paths(
+                        cast(EntityWrapper[m.ModelEntity], wrapper)
+                    ):
+                        if (source := wrapper._function_moves.get(target)) is not None:
+                            if moves.setdefault(target, source) != source:
+                                raise errors.Datam8ValidationError(
+                                    message=f"Several functions move to the same file: {target}"
+                                )
+            for wrapper in deleted_wrappers:
+                if isinstance(wrapper.entity, m.ModelEntity) and wrapper.source_file.is_file():
+                    deleted_functions.update(
+                        path
+                        for path in self._persisted_function_paths(wrapper.source_file)
+                        if path.is_relative_to(wrapper.source_file.parent.resolve())
+                    )
 
-            for source in deleted_functions:
-                if source.is_file():
-                    source.unlink()
-                    deleted_files.append(source)
+            move_sources = {
+                p for p in moves.values() if any(p.is_relative_to(root) for root in roots)
+            }
+            if moves or deleted_functions:
+                retained = self._retained_function_paths(
+                    {w.locator for w in changed_wrappers},
+                    {w.locator for w in deleted_wrappers},
+                    roots[1],
+                )
+                shared_targets = [path for path in moves.keys() & retained if path.exists()]
+                if shared_targets:
+                    raise errors.Datam8ValidationError(
+                        message="Function move would overwrite a source that is still referenced.",
+                        details={"files": sorted(str(path) for path in shared_targets)},
+                    )
+                deleted_functions.update(move_sources)
+                deleted_functions.difference_update(retained | moves.keys())
+            created = create_source[0] if create_source is not None else None
+            self.check_files([*moves, *moves.values(), *deleted_functions], absent=created)
+            paths = [
+                *file_to_wrappers,
+                *moves,
+                *deleted_functions,
+                *move_sources,
+            ]
+            if created is not None:
+                paths.append(created)
+            with model_save_files(descriptor, paths, roots=roots):
+                sources = {
+                    path: (path.read_bytes(), S_IMODE(path.stat().st_mode))
+                    for path in set(moves.values())
+                }
+                for target, source in moves.items():
+                    data, mode = sources[source]
+                    atomic_write(target, data, mode=mode)
+                if create_source is not None:
+                    atomic_write(*create_source)
+                for path, wrappers in file_to_wrappers.items():
+                    # Defer the changes to file references and dirty flags until the save commits.
+                    file_ref = copy(self._model_files[path])
+                    file_ref.renamed_locators = file_ref.renamed_locators.copy()
+                    if path.exists():
+                        if file_ref.update(
+                            wrappers=wrappers["changed"], deleted=wrappers["deleted"]
+                        ):
+                            deleted_files.append(path)
+                    else:
+                        file_ref.create(wrappers=wrappers["changed"])
+                    saved_refs[path] = file_ref
 
-        self._model_files.update(saved_refs)
-        for wrapper in changed_wrappers:
-            wrapper._changed = False
-        for wrapper in deleted_wrappers:
-            del self[wrapper.locator.entityType][wrapper.locator]
+                for source in deleted_functions:
+                    if source.is_file():
+                        source.unlink()
+                        deleted_files.append(source)
+                saved_fingerprints = {path.absolute(): fingerprint(path) for path in paths}
 
-        # remove file refs if there are no more locators associated with them
-        self.cleanup_entity_file_references()
+            self._fingerprints.update(saved_fingerprints)
+            self._model_files.update(saved_refs)
+            for wrapper in changed_wrappers:
+                wrapper._function_moves.clear()
+                wrapper._changed = False
+            for wrapper in deleted_wrappers:
+                del self[wrapper.locator.entityType][wrapper.locator]
+
+            self.cleanup_entity_file_references()
 
         # for every deleted file check if there are now empty sub-directories and if after
         # deleting the file, the containing dir is also empty

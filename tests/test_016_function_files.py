@@ -1,11 +1,15 @@
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from datam8 import config, factory
 from datam8.api.app import create_app
+from datam8.errors import Datam8Error
+from datam8.model.model import EntityFileRef
+from datam8.operations import ModelSession, Operation
 
 
 @pytest.fixture
@@ -391,3 +395,300 @@ def test_api_function_delete_rolls_back_if_source_cannot_be_removed(function_sol
     assert client.get("/model/unsaved").json()["count"] == 0
     assert client.delete("/functions/1/2").status_code == 204
     assert not source.exists()
+
+
+class InterruptedFunctionSave(BaseException):
+    pass
+
+
+def test_function_create_cannot_overwrite_a_staged_move(function_solution):
+    client, _, source = function_solution("clean.py")
+    target = source.with_name("pending.py")
+    assert client.post("/functions/1/1/move", json={"newPath": target.name}).status_code == 204
+    response = client.post(
+        "/functions/1",
+        json={"stepNo": 4, "name": "New", "source": target.name, "sourceCode": "# overwrite"},
+    )
+    assert response.status_code == 409, response.text
+    assert not target.exists()
+    assert client.post("/model/save").status_code == 204
+    assert target.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("failure", [OSError, InterruptedFunctionSave])
+def test_force_function_move_rolls_back_both_sources(function_solution, monkeypatch, failure):
+    client, root, source = function_solution("clean.py")
+    model = factory.get_model()
+    wrapper = model.modelEntities["Core/Customer"]
+    wrapper.update(transformations=wrapper.entity.transformations[:1])
+    model.save()
+    target = source.with_name("target.py")
+    target.write_bytes(b"# existing destination")
+    entity = root / "Model/Core/Customer.json"
+    original = {p: p.read_bytes() for p in (entity, source, target)}
+    response = client.post("/functions/1/1/move", json={"newPath": target.name, "force": True})
+    assert response.status_code == 204, response.text
+    assert all(p.read_bytes() == data for p, data in original.items())
+    assert client.get("/functions/1/1").json()["item"]["source_code"] == source.read_text()
+
+    update = EntityFileRef.update
+
+    def fail_after_write(self, **kwargs):
+        update(self, **kwargs)
+        assert target.read_bytes() == original[source]
+        raise failure("after writing metadata")
+
+    unlink = Path.unlink
+
+    def interrupt_after_removal(path, *args, **kwargs):
+        result = unlink(path, *args, **kwargs)
+        if path == source:
+            raise failure("after removing original")
+        return result
+
+    with monkeypatch.context() as patch:
+        if failure is InterruptedFunctionSave:
+            patch.setattr(Path, "unlink", interrupt_after_removal)
+        else:
+            patch.setattr(EntityFileRef, "update", fail_after_write)
+        with pytest.raises(failure):
+            model.save()
+
+    if failure is InterruptedFunctionSave:
+        factory._model = asyncio.run(factory.load_model(config.solution_path))
+        assert client.get("/functions/1/1").json()["item"]["source_code"] == source.read_text()
+        assert (
+            client.post(
+                "/functions/1/1/move", json={"newPath": target.name, "force": True}
+            ).status_code
+            == 204
+        )
+    else:
+        assert factory.get_model().modelEntities["Core/Customer"].has_changed
+    assert all(p.read_bytes() == data for p, data in original.items())
+
+    assert client.post("/model/save").status_code == 204
+    assert target.read_bytes() == original[source]
+    assert not source.exists()
+
+
+@pytest.mark.parametrize("folder", [False, True])
+def test_tree_move_keeps_shared_function_and_rolls_back_on_target_error(
+    function_solution, monkeypatch, folder
+):
+    client, root, source = function_solution("clean.py", neighbour_source="../Core/clean.py")
+    entity = root / "Model/Core/Customer.json"
+    before = entity.read_bytes()
+    if folder:
+        # Move just this subtree, leaving the neighbouring entity outside it.
+        original_dir = root / "Model/Core/Before"
+        original_dir.mkdir()
+        entity = entity.rename(original_dir / entity.name)
+        source = source.rename(original_dir / source.name)
+        neighbour = root / "Model/Core/Neighbour.json"
+        neighbour.write_text(neighbour.read_text().replace("../Core/clean.py", "Before/clean.py"))
+        factory._model = asyncio.run(factory.load_model(config.solution_path))
+
+    name = "Core/Before/" if folder else "Core/Customer"
+    destination = "Core/After/" if folder else "Core/After/Customer"
+    response = client.post(
+        "/entities/move",
+        json={"from": f"modelEntities/{name}", "to": f"modelEntities/{destination}"},
+    )
+    assert response.status_code == 200, response.text
+    original = source.read_bytes()
+    target = root / "Model/Core/After/clean.py"
+    assert source.read_bytes() == original
+    assert not target.exists()
+    replace = Path.replace
+
+    def fail_move(path, destination):
+        if destination == target:
+            raise PermissionError("locked destination")
+        return replace(path, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_move)
+        with pytest.raises(PermissionError, match="locked destination"):
+            client.post("/model/save")
+    assert source.read_bytes() == original
+    assert entity.read_bytes() == before
+    assert not target.exists()
+    assert client.post("/model/save").status_code == 204
+    assert not entity.exists()
+    assert target.read_bytes() == original
+    assert client.get("/functions/2/1").json()["item"]["source_code"] == source.read_text()
+
+
+@pytest.mark.parametrize("failure", [OSError, InterruptedFunctionSave])
+def test_function_create_recovers_metadata_and_new_file(function_solution, monkeypatch, failure):
+    _, root, _ = function_solution("clean.py")
+    entity = root / "Model/Core/Customer.json"
+    target = entity.with_name("created.py")
+    before = entity.read_bytes()
+    wrapper = factory.get_model().modelEntities["Core/Customer"]
+    update = EntityFileRef.update
+
+    def fail_after_write(self, **kwargs):
+        update(self, **kwargs)
+        assert target.read_bytes() == b"# new"
+        raise failure("create interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EntityFileRef, "update", fail_after_write)
+        with pytest.raises(failure, match="create interrupted"):
+            ModelSession(model=factory.get_model()).execute(
+                Operation(
+                    op="functions.create",
+                    locator="modelEntities/Core/Customer",
+                    data={
+                        "stepNo": 4,
+                        "name": "New",
+                        "kind": "function",
+                        "function": {"source": target.name},
+                    },
+                    source_code="# new",
+                )
+            )
+    if failure is InterruptedFunctionSave:
+        factory._model = asyncio.run(factory.load_model(config.solution_path))
+        wrapper = factory.get_model().modelEntities["Core/Customer"]
+    assert entity.read_bytes() == before
+    assert not target.exists()
+    assert not wrapper.has_changed
+    assert [t.stepNo for t in wrapper.entity.transformations] == [1, 2, 3]
+
+
+def test_function_update_is_atomic_and_does_not_save_other_edits(function_solution, monkeypatch):
+    client, root, source = function_solution("clean.py", shared=True)
+    other = factory.get_model().modelEntities["Core/Neighbour"]
+    other.update(displayName="Pending")
+    before = (root / "Model/Core/Neighbour.json").read_bytes()
+    original = source.read_bytes()
+    source.chmod(0o640)
+    mode = source.stat().st_mode
+    replace = Path.replace
+
+    def fail_replacement(path, destination):
+        if destination == source:
+            assert path.read_bytes() == b"# edited"
+            raise PermissionError("locked source")
+        return replace(path, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_replacement)
+        with pytest.raises(PermissionError, match="locked source"):
+            client.post("/functions/1/1", json={"sourceCode": "# edited"})
+    assert source.read_bytes() == original
+    assert client.post("/functions/1/1", json={"sourceCode": "# edited"}).status_code == 204
+    assert source.read_bytes() == b"# edited"
+    assert source.stat().st_mode == mode
+    assert other.source_file.read_bytes() == before
+    assert other.has_changed
+
+
+@pytest.mark.parametrize("pending_delete", [False, True])
+def test_selective_entity_delete_keeps_persisted_shared_reference(
+    function_solution, pending_delete
+):
+    client, root, source = function_solution("clean.py", neighbour_source="../Core/clean.py")
+    model = factory.get_model()
+    other = model.modelEntities["Core/Neighbour"]
+    before = other.source_file.read_bytes()
+    if pending_delete:
+        model.delete_entities("modelEntities/Core/Neighbour")
+    else:
+        other.update(transformations=[])
+    model.delete_entities("modelEntities/Core/Customer")
+    saved = client.post("/model/save", json={"locator": "modelEntities/Core/Customer"})
+    assert saved.status_code == 204, saved.text
+    assert not (root / "Model/Core/Customer.json").exists()
+    assert other.source_file.read_bytes() == before
+    assert source.is_file()
+    assert other.is_deleted if pending_delete else other.has_changed
+    if pending_delete:
+        assert client.post("/model/save").status_code == 204
+        assert not source.exists()
+
+
+def test_independent_models_can_save_disjoint_files_and_reload_after_conflict(function_solution):
+    function_solution("clean.py", shared=True)
+    first = factory.get_model()
+    second = asyncio.run(factory.load_model(config.solution_path))
+    stale = second.modelEntities["Core/Customer"]
+    first.modelEntities["Core/Customer"].update(displayName="First")
+    first.save()
+    saved = stale.source_file.read_bytes()
+    second.modelEntities["Core/Neighbour"].update(displayName="Independent")
+    second.save()
+    stale.update(displayName="Stale")
+    with pytest.raises(Datam8Error) as error:
+        second.save()
+    assert error.value.code == "conflict"
+    assert error.value.details["files"] == [str(stale.source_file)]
+    assert stale.source_file.read_bytes() == saved
+    assert stale.has_changed
+    assert stale.entity.displayName == "Stale"
+    reloaded = asyncio.run(factory.load_model(config.solution_path))
+    for label in ("Retry", "Next edit"):
+        reloaded.modelEntities["Core/Customer"].update(displayName=label)
+        reloaded.save()
+        assert json.loads(stale.source_file.read_bytes())["displayName"] == label
+
+
+@pytest.mark.parametrize("kind", ["changed", "deleted", "created", "descriptor", "function"])
+def test_save_conflicts_do_not_touch_any_affected_files(function_solution, kind):
+    client, root, source = function_solution("clean.py", shared=True)
+    model = factory.get_model()
+    other = model.modelEntities["Core/Neighbour"]
+    other.update(displayName="Pending")
+    metadata = root / "Model/Core/Customer.json"
+    target = source.with_name("new.py")
+    assert client.post("/functions/1/1/move", json={"newPath": target.name}).status_code == 204
+    if kind == "changed":
+        conflict = metadata
+        conflict.write_bytes(conflict.read_bytes() + b"\n")
+    elif kind == "deleted":
+        conflict = metadata
+        conflict.unlink()
+    elif kind == "created":
+        conflict = target
+        conflict.write_bytes(b"# external destination")
+    elif kind == "descriptor":
+        conflict = config.solution_path
+        conflict.write_bytes(conflict.read_bytes() + b"\n")
+    else:
+        conflict = source
+        conflict.write_bytes(b"# external source")
+    originals = {
+        p: p.read_bytes() if p.exists() else None
+        for p in (metadata, other.source_file, source, target, config.solution_path)
+    }
+    response = client.post("/model/save")
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "conflict"
+    assert response.json()["details"]["files"] == [str(conflict)]
+    assert model.modelEntities["Core/Customer"].has_changed and other.has_changed
+    assert all((p.read_bytes() if p.exists() else None) == data for p, data in originals.items())
+
+
+@pytest.mark.parametrize("absolute", [True, False])
+def test_model_save_with_external_solution_paths(function_solution, tmp_path_factory, absolute):
+    _, root, source = function_solution("clean.py")
+    external = tmp_path_factory.mktemp("external-model")
+    target_model = (root / "Model").rename(external / "Model")
+    target_base = (root / "Base").rename(external / "Base")
+    descriptor = json.loads(config.solution_path.read_bytes())
+    paths = (target_base, target_model)
+    if not absolute:
+        paths = tuple(path.relative_to(root, walk_up=True) for path in paths)
+    descriptor.update(basePath=str(paths[0]), modelPath=str(paths[1]))
+    config.solution_path.write_text(json.dumps(descriptor), encoding="utf-8")
+    model = asyncio.run(factory.load_model(config.solution_path))
+    model.move_entities("modelEntities/Core/Customer", "modelEntities/Core/Archive/Customer")
+    original = (target_model / source.relative_to(root / "Model")).read_bytes()
+    model.save()
+    assert (target_model / "Core/Archive/clean.py").read_bytes() == original
+    assert asyncio.run(factory.load_model(config.solution_path)).has_locator(
+        "modelEntities/Core/Archive/Customer"
+    )

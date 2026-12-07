@@ -5,12 +5,12 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile, gettempdir
 
-from datam8.errors import Datam8Error
+from datam8.errors import Datam8Error, Datam8ValidationError
 
 
 @contextmanager
@@ -62,6 +62,59 @@ def atomic_write(path: Path, data: bytes, *, mode: int | None = None) -> None:
         temporary.replace(path)
 
 
+type Fingerprint = tuple[Path, str] | None
+
+
+def fingerprint(path: Path, data: bytes | None = None) -> Fingerprint:
+    if data is None:
+        if path.is_dir():
+            return path.resolve(), "directory"
+        data = _read_file(path)
+    if data is None:
+        return (path.resolve(), "broken link") if path.is_symlink() else None
+    return path.resolve(), hashlib.sha256(data).hexdigest()
+
+
+def absolute_path(path: Path) -> Path:
+    return Path(os.path.abspath(path))
+
+
+def check_fingerprints(expected: Mapping[Path, Fingerprint]) -> None:
+    conflicts = [str(path) for path, known in expected.items() if fingerprint(path) != known]
+    if conflicts:
+        raise Datam8Error(
+            code="conflict",
+            message="Files changed on disk. Reload the solution before saving.",
+            details={"files": sorted(conflicts)},
+            hint="Reload the solution and reapply the changes.",
+        )
+
+
+def validate_clean_output(output: Path, solution: Path, protected: Iterable[Path]) -> Path:
+    requested, output = absolute_path(output), output.resolve()
+    git_dirs = []
+    for directory in (solution, *solution.parents, output, *output.parents):
+        marker = directory / ".git"
+        if marker.is_file() and not marker.is_symlink():
+            contents = marker.read_text(encoding="utf-8").strip()
+            if contents.startswith("gitdir: "):
+                git_dirs.append(directory / contents.removeprefix("gitdir: "))
+        elif marker.exists():
+            git_dirs.append(marker)
+    if (
+        output == output.parent
+        or solution.is_relative_to(output)
+        or any(part.lower() == ".git" for path in (requested, output) for part in path.parts)
+        or any(
+            output.is_relative_to(path) or path.is_relative_to(output)
+            for path in (item.resolve() for item in [*protected, *git_dirs])
+        )
+        or any(output.rglob(".git"))
+    ):
+        raise Datam8ValidationError(message=f"Clean output overlaps a protected path: {output}")
+    return output
+
+
 def _journal(solution: Path) -> Path:
     return solution.resolve().with_name(f".{solution.name}.save-journal")
 
@@ -110,9 +163,15 @@ def recover_model_save(solution: Path, *, roots: tuple[Path, Path] | None = None
         if path.is_symlink():
             path.unlink()
         data = None if encoded is None else base64.b64decode(encoded)
+        current = _read_file(path)
+        current_mode = stat.S_IMODE(path.stat().st_mode) if current is not None else None
+        if current == data and (data is None or current_mode == mode):
+            continue
+        if os.name == "nt" and current_mode is not None and not current_mode & stat.S_IWRITE:
+            path.chmod(current_mode | stat.S_IWRITE)
         if data is None:
             path.unlink(missing_ok=True)
-        elif _read_file(path) != data:
+        else:
             atomic_write(path, data, mode=mode)
     journal.unlink()
 
@@ -121,37 +180,39 @@ def recover_model_save(solution: Path, *, roots: tuple[Path, Path] | None = None
 def model_save_files(
     solution: Path, paths: Iterable[Path], *, roots: tuple[Path, Path]
 ) -> Iterator[None]:
-    """Keep the original file contents until all writes have completed."""
+    """Keep the original file contents until all writes have completed, under the solution lock."""
     journal = _journal(solution)
-    with solution_lock(solution):
-        if journal.exists():
-            raise Datam8Error(
-                code="conflict", message="Reload the solution to recover an interrupted save."
+    if solution.is_file() and _model_roots(solution) != roots:
+        raise Datam8Error(
+            code="conflict", message="Solution paths have changed. Reload before saving."
+        )
+    paths = {path.parent.resolve() / path.name for path in paths}
+    entries = []
+    for path in sorted(paths):
+        _check_path(path, solution, roots)
+        if path.is_symlink():
+            entries.append((str(path), str(path.readlink()), None))
+    for path in sorted({path.resolve() for path in paths}):
+        _check_path(path, solution, roots)
+        data = _read_file(path)
+        entries.append(
+            (
+                str(path),
+                None if data is None else base64.b64encode(data).decode("ascii"),
+                None if data is None else stat.S_IMODE(path.stat().st_mode),
             )
-        if solution.is_file() and _model_roots(solution) != roots:
-            raise Datam8Error(
-                code="conflict", message="Solution paths have changed. Reload before saving."
-            )
-        paths = {path.parent.resolve() / path.name for path in paths}
-        entries = []
-        for path in sorted(paths):
-            _check_path(path, solution, roots)
-            if path.is_symlink():
-                entries.append((str(path), str(path.readlink()), None))
-        for path in sorted({path.resolve() for path in paths}):
-            _check_path(path, solution, roots)
-            data = _read_file(path)
-            entries.append(
-                (
-                    str(path),
-                    None if data is None else base64.b64encode(data).decode("ascii"),
-                    None if data is None else stat.S_IMODE(path.stat().st_mode),
-                )
-            )
-        atomic_write(journal, json.dumps(entries).encode("utf-8"))
-        try:
-            yield
-            journal.unlink()
-        except Exception:
-            recover_model_save(solution, roots=roots)
-            raise
+        )
+    atomic_write(journal, json.dumps(entries).encode("utf-8"))
+    try:
+        yield
+        journal.unlink()
+    except Exception:
+        recover_model_save(solution, roots=roots)
+        raise
+
+
+def require_recovered_save(solution: Path) -> None:
+    if _journal(solution).exists():
+        raise Datam8Error(
+            code="conflict", message="Reload the solution to recover an interrupted save."
+        )

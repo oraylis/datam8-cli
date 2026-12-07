@@ -392,6 +392,8 @@ class EntityWrapper[T: b.BaseEntityType](BaseModel):
     "Flag to track if the wrapped entity has been changed"
     _deleted: bool = False
     "Flag to track if the wrapped entity has been deleted"
+    _function_moves: dict[Path, Path] = {}
+    "Pending function destinations and their current source files"
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, EntityWrapper):

@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import pathlib
 from concurrent import futures
+from functools import partial
 from typing import Any
 
 from pydantic import ValidationError
@@ -38,6 +39,7 @@ from datam8.model import (
     new_empty_entity_type_dict,
     wrap_base_entity,
 )
+from datam8.utils.file_safety import Fingerprint, fingerprint
 from datam8_model import base as b
 from datam8_model import data_product as dp
 from datam8_model import folder as f
@@ -69,16 +71,22 @@ async def parse_full_solution_async(solution_path: pathlib.Path, /) -> Model:
     """
     logger.debug("Start parsing solution")
 
-    solution, data = read_solution_file(solution_path)
+    content = solution_path.read_bytes()
+    solution, data = read_solution_file(solution_path, content=content)
+    fingerprints: dict[pathlib.Path, Fingerprint] = {}
     # Await every worker before restoring/changing workspace-global paths, even
     # when one parser fails. Otherwise a failed switch could leave a worker
     # reading the next workspace's configuration.
     with futures.ThreadPoolExecutor() as executor:
         worker_model = executor.submit(
-            __parse_model_entities, solution.modelPath, executor=executor
+            __parse_model_entities, solution.modelPath, executor=executor, fingerprints=fingerprints
         )
         worker_base = executor.submit(
-            __parse_base_entities, solution.basePath, solution.modelPath, executor=executor
+            __parse_base_entities,
+            solution.basePath,
+            solution.modelPath,
+            executor=executor,
+            fingerprints=fingerprints,
         )
         base_entities = worker_base.result()
         model_entities = worker_model.result()
@@ -89,6 +97,8 @@ async def parse_full_solution_async(solution_path: pathlib.Path, /) -> Model:
         modelEntities=model_entities,  # type: ignore[ty:invalid-argument-type]
         **base_entities,
     )
+    model._fingerprints = fingerprints
+    model.bind_descriptor(solution_path, content=content)
 
     logger.info("Parsed all files in solution")
 
@@ -104,9 +114,11 @@ def parse_solution_file(path: pathlib.Path, /) -> s.Solution:
     return solution
 
 
-def read_solution_file(path: pathlib.Path, /) -> tuple[s.Solution, dict[str, Any]]:
+def read_solution_file(
+    path: pathlib.Path, /, *, content: bytes | None = None
+) -> tuple[s.Solution, dict[str, Any]]:
     """Read the validated descriptor and retain the original JSON values."""
-    content = path.read_text(encoding="utf-8")
+    content = path.read_bytes() if content is None else content
     solution = s.Solution.model_validate_json(content)
 
     if solution.schemaVersion not in config.supported_model_versions:
@@ -139,6 +151,7 @@ def __parse_model_entities(
     path: pathlib.Path,
     *,
     executor: futures.ThreadPoolExecutor | None = None,
+    fingerprints: dict[pathlib.Path, Fingerprint],
 ) -> EntityRepository[m.ModelEntity]:
     model_entities: EntityRepository[m.ModelEntity] = EntityRepository(
         entity_type=b.EntityType.MODEL_ENTITIES.value
@@ -147,10 +160,9 @@ def __parse_model_entities(
 
     logger.debug(f"Scanning {path} for model entities")
 
+    directory = config.solution_folder_path / path
     model_files = [
-        file
-        for file in (config.solution_folder_path / path).glob("**/*.json")
-        if not file.match(".properties.json")
+        file for file in directory.glob("**/*.json") if not file.match(".properties.json")
     ]
 
     if not model_files:
@@ -161,19 +173,22 @@ def __parse_model_entities(
     else:
         _executor = executor
 
-    loaded_entities = _executor.map(__parse_model_entity_file, model_files)
+    loaded_entities = _executor.map(
+        partial(__parse_model_entity_file, fingerprints=fingerprints), model_files
+    )
 
     for rel_path, model_entity_or_err in loaded_entities:
         if isinstance(model_entity_or_err, ValidationError):
             parse_errors[rel_path] = model_entity_or_err
             continue
 
-        clean_path = rel_path.as_posix().removeprefix(path.as_posix())
-        locator = Locator.from_path(f"{b.EntityType.MODEL_ENTITIES.value}{clean_path}")
+        locator = Locator.from_path(
+            pathlib.Path(b.EntityType.MODEL_ENTITIES.value) / rel_path.relative_to(directory)
+        )
         model_entities.add(
             locator,
             EntityWrapper[m.ModelEntity](
-                source_file=config.solution_folder_path / rel_path,
+                source_file=rel_path,
                 locator=locator,
                 entity=model_entity_or_err,
             ),
@@ -191,19 +206,19 @@ def __parse_model_entities(
 
 
 def __parse_model_entity_file(
-    path: pathlib.Path, /
+    path: pathlib.Path, /, *, fingerprints: dict[pathlib.Path, Fingerprint]
 ) -> tuple[pathlib.Path, m.ModelEntity | ValidationError]:
-    rel_path = path.relative_to(config.solution_folder_path)
-
     try:
-        model_entity = m.ModelEntity.from_json_file(path)
+        data = path.read_bytes()
+        model_entity = m.ModelEntity.model_validate_json(data)
+        fingerprints[path.absolute()] = fingerprint(path, data)
     except ValidationError as err:
         logger.error(f"{path}: \n{err}")
-        return rel_path, err
+        return path, err
 
-    logger.debug(rel_path)
+    logger.debug(path)
 
-    return rel_path, model_entity
+    return path, model_entity
 
 
 def __parse_base_entities(
@@ -212,6 +227,7 @@ def __parse_base_entities(
     model_path: pathlib.Path,
     *,
     executor: futures.ThreadPoolExecutor | None = None,
+    fingerprints: dict[pathlib.Path, Fingerprint],
 ) -> dict[str, EntityRepository[Any]]:
     logger.debug(f"Scanning {base_path} for base entities")
     logger.debug(f"Scanning {model_path} for folder entities")
@@ -229,7 +245,9 @@ def __parse_base_entities(
     )
     del base_entities[b.EntityType.MODEL_ENTITIES]
 
-    loaded_entities = _executor.map(__parse_base_entity_file, base_files)
+    loaded_entities = _executor.map(
+        partial(__parse_base_entity_file, fingerprints=fingerprints), base_files
+    )
     parse_errors: dict[pathlib.Path, ValidationError] = {}
 
     for rel_path, base_entity_list_or_err in loaded_entities:
@@ -250,14 +268,22 @@ def __parse_base_entities(
                         pathlib.Path(entity_type.value, getattr(entity, "property"), locator_path)  # noqa: B009
                     )
                 case b.EntityType.FOLDERS:
-                    locator_path = rel_path.parents[1] / locator_path
+                    directory = config.solution_folder_path / model_path
+                    if rel_path.is_relative_to(directory):
+                        parents = rel_path.parent.relative_to(directory).parent
+                        locator_path = pathlib.Path(entity_type.value) / parents / locator_path
+                    else:
+                        locator_path = (
+                            rel_path.parents[1].relative_to(config.solution_folder_path)
+                            / locator_path
+                        )
 
             base_entities[entity_type].append(
                 wrap_base_entity(
                     entity_type=entity_type,
                     locator_path=locator_path,
                     entity=entity,
-                    source_file=config.solution_folder_path / rel_path,
+                    source_file=rel_path,
                 )
             )
 
@@ -284,22 +310,22 @@ def __parse_base_entities(
 
 
 def __parse_base_entity_file(
-    path: pathlib.Path, /
+    path: pathlib.Path, /, *, fingerprints: dict[pathlib.Path, Fingerprint]
 ) -> tuple[pathlib.Path, tuple[b.EntityType, list[b.BaseEntityType]] | ValidationError]:
-    rel_path = path.relative_to(config.solution_folder_path)
-
     try:
-        base_entities = b.BaseEntities.from_json_file(path)
+        data = path.read_bytes()
+        base_entities = b.BaseEntities.model_validate_json(data)
+        fingerprints[path.absolute()] = fingerprint(path, data)
     except ValidationError as err:
         logger.error(f"{path}: \n{err}")
-        return rel_path, err
+        return path, err
 
     entities_type = __parse_base_entity_type(base_entities.root.type)
     entities = getattr(base_entities.root, entities_type.value)
 
-    logger.debug(rel_path)
+    logger.debug(path)
 
-    return rel_path, (entities_type, entities)
+    return path, (entities_type, entities)
 
 
 def __validate_folder_product_module(base_entities: dict[str, EntityRepository[Any]], /) -> None:
