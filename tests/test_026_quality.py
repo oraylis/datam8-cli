@@ -305,10 +305,10 @@ def test_sql_is_opaque_to_core_and_all_checks_can_be_deleted(quality_workspace):
             "checks": [
                 check(
                     execution="monitoring",
-                    definition={"type": "sql", "expression": "measured_value > 0"},
+                    definition={"type": "sql", "expression": "contact_email IS NOT NULL"},
                     input={
                         "type": "sql",
-                        "query": "SELECT COUNT(*) AS checked_rows, COUNT(*) AS measured_value FROM {target}",
+                        "query": "SELECT Id, Email AS contact_email FROM {target} WHERE IsActive = true",
                         "onEmpty": "no_data",
                     },
                 )
