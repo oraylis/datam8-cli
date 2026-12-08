@@ -197,6 +197,82 @@ def test_property_value_change_api_preserves_other_properties(
     assert list(base_path.rglob("*.json")) == [source]
 
 
+def test_renaming_property_moves_its_values_and_updates_references(rename_solution):
+    base_path = rename_solution.parent / "Base"
+    (base_path / "Properties.json").write_text(
+        json.dumps(
+            {
+                "type": "properties",
+                "properties": [
+                    {"name": "Tier", "displayName": "Tier"},
+                    {"name": "Category", "displayName": "Category"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    values_file = base_path / "PropertyValues.json"
+    values_file.write_text(
+        json.dumps(
+            {
+                "type": "propertyValues",
+                "propertyValues": [
+                    {"property": "Tier", "name": "Silver"},
+                    {"property": "Tier", "name": "Gold"},
+                    {"property": "Category", "name": "Retail"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    entity_file = rename_solution.parent / "Model" / "Customer.json"
+    entity_file.write_text(
+        json.dumps(
+            {
+                "id": 1,
+                "name": "Customer",
+                "attributes": [
+                    {
+                        "ordinalNumber": 1,
+                        "name": "Id",
+                        "attributeType": "ID",
+                        "dataType": {"type": "int", "nullable": False},
+                        "history": "SCD0",
+                        "dateAdded": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "properties": [{"property": "Tier", "value": "Silver"}],
+                "sources": [],
+                "transformations": [],
+                "relationships": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    model = asyncio.run(factory.load_model(rename_solution))
+
+    model.rename_entity("properties/Tier", "Classification")
+    assert model.propertyValues["Classification/Silver"].entity.property == "Classification"
+    assert model.propertyValues["Classification/Gold"].entity.property == "Classification"
+    assert model.propertyValues["Tier/Silver"].is_deleted
+    assert model.modelEntities.get_all()[0].entity.properties[0].property == "Classification"
+
+    model.save()
+    assert json.loads(values_file.read_text(encoding="utf-8"))["propertyValues"] == [
+        {"property": "Classification", "name": "Silver"},
+        {"property": "Classification", "name": "Gold"},
+        {"property": "Category", "name": "Retail"},
+    ]
+    assert json.loads(entity_file.read_text(encoding="utf-8"))["properties"] == [
+        {"property": "Classification", "value": "Silver"}
+    ]
+
+    reloaded = asyncio.run(factory.load_model(rename_solution))
+    assert reloaded.propertyValues["Classification/Silver"].entity.property == "Classification"
+    assert not reloaded.has_locator("propertyValues/Tier/Silver")
+    assert reloaded.modelEntities.get_all()[0].entity.properties[0].property == "Classification"
+
+
 def test_base_move_to_different_folder_still_changes_source(rename_solution):
     source = rename_solution.parent / "Base" / "Custom.json"
     source.write_text(

@@ -870,6 +870,32 @@ class Model:
         source_locator = _ensure_locator(locator)
         target_locator = source_locator.clone()
         target_locator.entityName = new_name
+
+        if source_locator.entityType == b.EntityType.PROPERTIES.value:
+            property_values = [
+                wrapper
+                for wrapper in self.propertyValues.values()
+                if not wrapper.is_deleted and wrapper.entity.property == source_locator.entityName
+            ]
+            if property_values:
+                with self.lock:
+                    property_wrapper = cast(EntityWrapperVariant, self[source_locator.entityType][source_locator])
+                    moves: list[tuple[EntityWrapperVariant, EntityWrapperVariant]] = [
+                        (
+                            property_wrapper,
+                            self._prepare_entity_move(property_wrapper, target_locator, force=False),
+                        )
+                    ]
+                    for wrapper in property_values:
+                        value_locator = wrapper.locator.clone()
+                        value_locator.folders = [*value_locator.folders[:-1], new_name]
+                        moves.append(
+                            (wrapper, self._prepare_entity_move(wrapper, value_locator, force=False))
+                        )
+                    self._validate_entity_moves(moves, force=False)
+                    self._apply_entity_moves(moves, force=False)
+                    return moves[0][1]
+
         moved_wrapper = self.move_entity(source_locator, target_locator)
         return moved_wrapper
 
