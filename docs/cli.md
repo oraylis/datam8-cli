@@ -30,6 +30,11 @@ The target is a positional name from the descriptor, not a template folder name.
 With no explicit target, the solution's default applies. `--payload` selects a
 registered payload and can be repeated. `--clean-output` deletes the selected
 target directory's contents before generation; keep authored files elsewhere.
+It refuses to clean a target that overlaps protected solution metadata, generator
+templates, or Git data.
+Generation writes directly into the target directory. If rendering fails, files
+already written during that run remain; with `--clean-output`, prior output was
+removed before rendering began. The CLI does not stage or roll back generated files.
 The current `--all` flag warns that it is ignored: run targets individually rather
 than relying on its help description.
 

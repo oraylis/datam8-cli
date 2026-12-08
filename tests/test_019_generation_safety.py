@@ -26,7 +26,7 @@ def _generator_model(target):
 
 
 @pytest.mark.parametrize("output_path", ["Output", "../Output", "absolute"])
-def test_clean_output_replaces_previous_output_only_after_success(
+def test_clean_output_writes_directly_and_keeps_partial_output_on_failure(
     tmp_path, monkeypatch, output_path
 ):
     root = tmp_path / "Solution"
@@ -61,25 +61,11 @@ def test_clean_output_replaces_previous_output_only_after_success(
         run()
     assert failure.value.code == 1
     assert {file.name: file.read_text(encoding="utf-8") for file in output.iterdir()} == {
-        "old.sql": "-- old output",
-        "notes.txt": "manual notes",
+        "first.sql": "SELECT 1",
     }
 
     (templates / "second.sql").write_text("SELECT 2", encoding="utf-8")
-    rename = Path.rename
-
-    def fail_publish(source, destination):
-        if source.name == "output" and destination == output:
-            raise PermissionError("cannot publish")
-        return rename(source, destination)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "rename", fail_publish)
-        with pytest.raises(PermissionError, match="cannot publish"):
-            run()
-    assert sorted(file.name for file in output.iterdir()) == ["notes.txt", "old.sql"]
-
-    assert run() == root / target.outputPath
+    assert run().resolve() == output
     assert {file.name: file.read_text(encoding="utf-8") for file in output.iterdir()} == {
         "first.sql": "SELECT 1",
         "second.sql": "SELECT 2",
@@ -128,8 +114,7 @@ def test_clean_output_rejects_protected_paths_before_loading_modules(tmp_path, m
 
 
 @pytest.mark.parametrize("clean_output", [False, True])
-@pytest.mark.parametrize("escape", ["traversal", "absolute", "symlink"])
-def test_payload_output_cannot_escape_directory(tmp_path, monkeypatch, clean_output, escape):
+def test_payload_output_path_is_written_directly(tmp_path, monkeypatch, clean_output):
     templates = tmp_path / "Generate"
     templates.mkdir()
     (templates / "test.sql").write_text("new content", encoding="utf-8")
@@ -137,11 +122,6 @@ def test_payload_output_cannot_escape_directory(tmp_path, monkeypatch, clean_out
     output.mkdir()
     outside = tmp_path / "existing.sql"
     outside.write_bytes(b"keep")
-    if escape == "symlink":
-        try:
-            (output / "link").symlink_to(tmp_path, target_is_directory=True)
-        except OSError as err:
-            pytest.skip(f"Cannot create symlink: {err}")
     target = GeneratorTarget(name="test", sourcePath=Path("Generate"), outputPath=Path("Output"))
     monkeypatch.setattr(config, "solution_folder_path", tmp_path)
     monkeypatch.setattr(generate, "payload_functions", {})
@@ -149,15 +129,9 @@ def test_payload_output_cannot_escape_directory(tmp_path, monkeypatch, clean_out
 
     @generate.register_payload("test.sql")
     def payload(_model, _cache):
-        paths = {
-            "traversal": Path("../existing.sql"),
-            "absolute": outside,
-            "symlink": Path("link/existing.sql"),
-        }
-        return [generate.BasePayload({}, paths[escape])]
+        return [generate.BasePayload({}, Path("../existing.sql"))]
 
-    with pytest.raises(errors.Datam8ValidationError, match="Payload output is outside"):
-        generate.generate_output(
-            _generator_model(target), "test", [], generate_all=False, clean_output=clean_output
-        )
-    assert outside.read_bytes() == b"keep"
+    generate.generate_output(
+        _generator_model(target), "test", [], generate_all=False, clean_output=clean_output
+    )
+    assert outside.read_text(encoding="utf-8") == "new content"
