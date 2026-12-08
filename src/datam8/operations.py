@@ -380,7 +380,9 @@ class ModelSession:
                 locator, model=self.model, mode=op.mode
             )
             if diff:
-                self.model.modelEntities[wrapper.locator].update(**wrapper.entity.model_dump())
+                self.model.modelEntities[wrapper.locator].update(
+                    **wrapper.entity.model_dump(), replace_extra_fields=True
+                )
         elif op.op == "secrets.set":
             from datam8.secrets import SecretResolver
 
@@ -476,7 +478,7 @@ class ModelSession:
                     message=f"Use rename/move to change entity identity field: {field}"
                 )
         validated = type(wrapper.entity).model_validate(data)
-        wrapper.update(**validated.model_dump())
+        wrapper.update(**validated.model_dump(), replace_extra_fields=True)
         wrapper.resolved = False
         self.model.resolve_wrapper(wrapper)
 
@@ -623,7 +625,7 @@ class ModelSession:
                 data["transformations"][replace_index] = transformation.model_dump(mode="json")
             validated = m.ModelEntity.model_validate(data)
             try:
-                wrapper.update(**validated.model_dump())
+                wrapper.update(**validated.model_dump(), replace_extra_fields=True)
                 return self.persist(
                     [path], locator=op.locator, create_source=(path, op.source_code.encode("utf-8"))
                 )

@@ -86,10 +86,17 @@ def test_full_property_value_update_removes_omitted_extra_fields():
         entity=PropertyValue(name="Silver", property="Tier", attr_1="fixture"),
     )
 
-    wrapper.update(displayName="Updated")
+    wrapper.update(
+        name="Silver",
+        property="Tier",
+        displayName="Updated",
+        default=False,
+        properties=[],
+    )
     assert wrapper.entity.attr_1 == "fixture"
 
     wrapper.update(
+        replace_extra_fields=True,
         name="Silver",
         property="Tier",
         displayName="Updated",

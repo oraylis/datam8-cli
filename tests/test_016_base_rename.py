@@ -197,6 +197,75 @@ def test_property_value_change_api_preserves_other_properties(
     assert list(base_path.rglob("*.json")) == [source]
 
 
+def test_property_value_update_modes_preserve_and_remove_extra_fields(
+    rename_solution, monkeypatch
+):
+    source = rename_solution.parent / "Base" / "PropertyValues.json"
+    source.write_text(
+        json.dumps(
+            {
+                "type": "propertyValues",
+                "propertyValues": [
+                    {
+                        "property": "write_mode",
+                        "name": "Default",
+                        "displayName": "Original",
+                        "attr_1": "keep-unless-deleted",
+                        "attr_2": "keep-unless-replaced",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(factory, "_model", asyncio.run(factory.load_model(rename_solution)))
+    client = TestClient(create_app())
+    locator = "/entities/propertyValues/write_mode/Default"
+    required_fields = {
+        "property": "write_mode",
+        "name": "Default",
+        "displayName": "Updated",
+        "default": False,
+        "properties": [],
+    }
+
+    # Even though this partial PATCH includes every required model field, omitted dynamic fields
+    # remain unchanged unless the caller explicitly requests their replacement or deletion.
+    response = client.patch(locator, json=required_fields)
+    assert response.status_code == 200, response.text
+    entity = response.json()["item"]["entity"]
+    assert entity["attr_1"] == "keep-unless-deleted"
+    assert entity["attr_2"] == "keep-unless-replaced"
+
+    response = client.patch(
+        locator,
+        params=[("deleteExtraFields", "attr_1")],
+        json=required_fields,
+    )
+    assert response.status_code == 200, response.text
+    entity = response.json()["item"]["entity"]
+    assert "attr_1" not in entity
+    assert entity["attr_2"] == "keep-unless-replaced"
+
+    response = client.patch(
+        locator,
+        params={"replaceExtraFields": "true"},
+        json=required_fields,
+    )
+    assert response.status_code == 200, response.text
+    entity = response.json()["item"]["entity"]
+    assert "attr_1" not in entity
+    assert "attr_2" not in entity
+
+    assert client.post("/model/save").status_code == 204
+    saved = json.loads(source.read_text(encoding="utf-8"))["propertyValues"][0]
+    assert saved["name"] == "Default"
+    assert saved["property"] == "write_mode"
+    assert saved["displayName"] == "Updated"
+    assert "attr_1" not in saved
+    assert "attr_2" not in saved
+
+
 def test_renaming_property_moves_its_values_and_updates_references(rename_solution):
     base_path = rename_solution.parent / "Base"
     (base_path / "Properties.json").write_text(
