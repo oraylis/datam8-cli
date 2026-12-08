@@ -2,8 +2,6 @@ import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
-import pytest
 
 from datam8 import factory
 from datam8.api.app import create_app
@@ -117,7 +115,7 @@ def test_property_value_delete_uses_property_and_name(tmp_path: Path) -> None:
     assert '"property": "Status"' in content
 
 
-def test_delete_last_min_items_collection_entry_is_rejected(tmp_path: Path) -> None:
+def test_delete_last_min_items_collection_entry_removes_file(tmp_path: Path) -> None:
     file_path = tmp_path / "DataTypes.json"
     file_path.write_text(
         """{
@@ -145,13 +143,12 @@ def test_delete_last_min_items_collection_entry_is_rejected(tmp_path: Path) -> N
         ),
     )
 
-    original_content = file_path.read_text(encoding="utf-8")
-    with pytest.raises(ValidationError):
-        file_ref.delete(wrappers=[wrapper])
-    assert file_path.read_text(encoding="utf-8") == original_content
+    assert file_ref.delete(wrappers=[wrapper]) is True
+    assert file_ref.locators == []
+    assert not file_path.exists()
 
 
-def test_delete_last_folder_metadata_entry_is_rejected(tmp_path: Path) -> None:
+def test_delete_last_folder_metadata_entry_removes_file(tmp_path: Path) -> None:
     file_path = tmp_path / "Folders.json"
     file_path.write_text(
         '{"type": "folders", "folders": [{"id": 1, "name": "Root"}]}',
@@ -169,10 +166,9 @@ def test_delete_last_folder_metadata_entry_is_rejected(tmp_path: Path) -> None:
         entity=Folder(id=1, name="Root"),
     )
 
-    original_content = file_path.read_text(encoding="utf-8")
-    with pytest.raises(ValidationError):
-        file_ref.delete(wrappers=[wrapper])
-    assert file_path.read_text(encoding="utf-8") == original_content
+    assert file_ref.delete(wrappers=[wrapper]) is True
+    assert file_ref.locators == []
+    assert not file_path.exists()
 
 
 def test_delete_last_data_source_keeps_empty_collection(tmp_path: Path) -> None:

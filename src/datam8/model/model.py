@@ -61,16 +61,6 @@ MODEL_DUMP_OPTIONS: dict[str, Any] = {
     "exclude_none": True,
 }
 
-EMPTY_BASE_COLLECTIONS = {
-    b.EntityType.PROPERTY_VALUES,
-    b.EntityType.ZONES,
-    b.EntityType.DATA_SOURCE_TYPES,
-    b.EntityType.PROPERTIES,
-    b.EntityType.DATA_SOURCES,
-    b.EntityType.DATA_PRODUCTS,
-}
-
-
 def class_from_type(_type: b.EntityType) -> type[b.BaseEntityType]:
     match _type:
         case b.EntityType.PROPERTIES:
@@ -873,8 +863,6 @@ class Model:
 
             if original.source_file == moved.source_file:
                 self._model_files[moved.source_file].renamed_locators[source] = target
-            else:
-                self._model_files[original.source_file].moved_locators.add(source)
             logger.info("Moved %s to %s", source, target)
 
     def rename_entity(self, locator: LocatorOrString, /, new_name: str) -> EntityWrapperVariant:
@@ -1337,7 +1325,6 @@ class Model:
             # Defer the changes to file references and dirty flags until the save commits.
             file_ref = copy(self._model_files[path])
             file_ref.renamed_locators = file_ref.renamed_locators.copy()
-            file_ref.moved_locators = file_ref.moved_locators.copy()
             if path.exists():
                 if file_ref.update(wrappers=wrappers["changed"], deleted=wrappers["deleted"]):
                     deleted_files.append(path)
@@ -1392,7 +1379,6 @@ class EntityFileRef:
         self.file_path: Path = file_path
         self.locators: list[Locator] = locators or []
         self.renamed_locators: dict[Locator, Locator] = {}
-        self.moved_locators: set[Locator] = set()
 
     def __repr__(self) -> str:
         return f"EntityFileRef({self._type} file={self.file_path})"
@@ -1497,18 +1483,26 @@ class EntityFileRef:
                         entities.append(wrapper.entity)
 
                 if deleted:
-                    deletion_is_move = all(
-                        wrapper.locator in self.moved_locators for wrapper in deleted
-                    )
                     entities = self._remove_entities(entities, deleted)
+
+                try:
+                    setattr(current_content.root, self._type.value, entities)
+                except ValidationError as error:
+                    validation_errors = error.errors()
+                    error_context = (
+                        validation_errors[0].get("ctx") or {} if len(validation_errors) == 1 else {}
+                    )
                     if (
                         not entities
-                        and self._type not in EMPTY_BASE_COLLECTIONS
-                        and deletion_is_move
+                        and len(validation_errors) == 1
+                        and validation_errors[0]["type"] == "too_short"
+                        and validation_errors[0]["loc"] == (self._type.value,)
+                        and error_context.get("actual_length") == 0
+                        and error_context.get("min_length", 0) > 0
                     ):
                         self.file_path.unlink(missing_ok=True)
                         return True
-                setattr(current_content.root, self._type.value, entities)
+                    raise
 
         suffix = "" if deleted else "\n"
         atomic_write(
@@ -1536,5 +1530,4 @@ class EntityFileRef:
         assert len(self.locators) == len(kept)
         for locator in obsolete:
             self.renamed_locators.pop(locator, None)
-        self.moved_locators.difference_update(obsolete)
         return kept
