@@ -391,7 +391,7 @@ def test_stale_base_file_conflicts_even_when_editing_different_rows(rename_solut
 
 
 @pytest.mark.parametrize("filename", ["Properties.json", "Custom/Nested/Properties.json"])
-def test_delete_last_collection_keeps_external_base_root(rename_solution, filename):
+def test_delete_last_collection_keeps_empty_base_collection(rename_solution, filename):
     parent = rename_solution.parent
     root = parent / "Solution"
     root.mkdir()
@@ -416,7 +416,10 @@ def test_delete_last_collection_keeps_external_base_root(rename_solution, filena
     model.save()
 
     assert base.is_dir()
-    assert not list(base.iterdir())
+    assert json.loads(collection.read_text(encoding="utf-8")) == {
+        "type": "properties",
+        "properties": [],
+    }
     assert (parent / "Outside/Empty").is_dir()
 
 
