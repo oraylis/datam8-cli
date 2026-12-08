@@ -470,6 +470,23 @@ class EntityWrapper[T: b.BaseEntityType](BaseModel):
                 )
         new_entity = self.entity.model_copy(update=kwargs, deep=True)
 
+        # Extra fields represent user-defined metadata on extensible base entities. The API's
+        # full-entity updates include every required model field, so omitted extra fields in that
+        # payload mean the user removed them. Keep extras for partial updates.
+        extra_fields = new_entity.__pydantic_extra__
+        if extra_fields is not None and type(new_entity).model_config.get("extra") == "allow":
+            fields = type(new_entity).model_fields
+            provided = set(kwargs)
+            provided.update(
+                name
+                for name, field in fields.items()
+                if field.alias is not None and field.alias in kwargs
+            )
+            required = {name for name, field in fields.items() if field.is_required()}
+            if required.issubset(provided):
+                for name in set(extra_fields) - set(kwargs):
+                    extra_fields.pop(name)
+
         try:
             new_entity = type(new_entity).model_validate(new_entity)
         except ValidationError as err:
