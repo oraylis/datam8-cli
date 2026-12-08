@@ -190,14 +190,14 @@ editor. Runtime configuration changes and process failure may require a restart.
   still referenced after the save is kept. The destination must be under the
   configured model or base directory. A move cannot replace a source
   that another function still uses. Function source updates replace the file
-  atomically and leave pending model changes unsaved. Save a pending Function
-  move before updating its source. That update otherwise returns `409`.
+  atomically and leave pending model changes unsaved. Source updates return
+  `409` while a Function move affecting that source is pending. Commit the
+  move with `POST /model/save` before retrying the update.
   A normal `POST /model/reload` also returns `409` while a move is pending.
   `POST /model/reload?force=true` discards it.
 - `POST /model/generate` reads the active in-memory model. With a pending Function
   move, `get_function()` reads the old source and reports the staged destination.
-  Payloads that open the new path on disk need the move saved first. The desktop
-  generator invokes the CLI and uses the persisted model.
+  Payloads that open the new path on disk need the move saved first.
 - Clean generation rejects output paths that could replace the solution or its
   model, base, plugin, diagram, generator source or Git directories. Dedicated
   internal and external output directories are supported. Each payload must write
@@ -206,22 +206,6 @@ editor. Runtime configuration changes and process failure may require a restart.
   contents and transformation stay as they were.
 - Built-in plugin IDs use `builtin:*`, for example `builtin:SQLServer`.
 - Preview requires the plugin capability `previewData`.
-
-### Frontend compatibility
-
-`useEntityState.onSubmit` saves dirty Function code before saving entity
-metadata. If the rename editor has already staged a Function move, that order
-produces a conflict. Flush the code edit before requesting the move, or complete
-`/model/save` after the move before submitting the code update. Surface the
-backend conflict message and keep the draft available for retry. The desktop
-legacy file fallback should require HTTP `404` for a missing source. Matching
-general error text such as `source file` can also pick up validation failures.
-
-Generation from the UI should wait for pending moves to be saved when the target
-reads source paths directly. Saving also ensures that desktop generation picks up
-the rename. For Python callers, `datam8.functions.update_function()` uses the
-active model by default. Pass `model=` for a wrapper from a separately loaded
-solution. `Function.to_path()` exports source text to a caller-selected path.
 
 ## Source import and refresh
 
