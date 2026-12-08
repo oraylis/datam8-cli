@@ -1485,9 +1485,6 @@ class EntityFileRef:
 
                 if deleted:
                     entities = self._remove_entities(entities, deleted)
-                    if not entities:
-                        self.file_path.unlink(missing_ok=True)
-                        return True
                 setattr(current_content.root, self._type.value, entities)
 
         suffix = "" if deleted else "\n"
