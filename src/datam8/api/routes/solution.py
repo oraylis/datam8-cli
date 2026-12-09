@@ -23,7 +23,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from datam8 import config, factory, model, solution
+from datam8 import config, factory, model, solution, utils
 from datam8.errors import Datam8ValidationError
 from datam8.operations import update_solution_file
 from datam8_model import base as b
@@ -113,7 +113,7 @@ async def get_full_solution() -> JSONResponse:
                 empty_base_collections.append(
                     EmptyBaseCollection(
                         entityType=entity_type,
-                        sourceFile=source_file.relative_to(model.solution_root).as_posix(),
+                        sourceFile=utils.relative_path(source_file, model.solution_root).as_posix(),
                     )
                 )
 
