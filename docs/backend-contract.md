@@ -48,7 +48,8 @@ The current `create_app().openapi()` exposes these domains (no `/api` prefix):
 - `POST /model/save`, `POST /model/reload`, `GET /model/unsaved`.
 - `POST /model/generate`: optional body `{ "target": "...", "cleanOutput": true,
   "payloads": [] }`; synchronous response `{ "target": "...", "outputPath": "...",
-  "message": null }`. Uses the currently loaded solution.
+  "message": null }`. Uses the currently loaded solution. With `cleanOutput`,
+  existing output is replaced only after rendering succeeds.
 - `/functions/*` for function retrieval, creation, updates, deletion and moves.
 - `GET /plugins`, `POST /plugins/reload`, `GET /plugins/{plugin_id}` and its
   `/ui-schema`, `/data-type-mappings`, `/connection-properties` subpaths.
@@ -114,7 +115,7 @@ editor. Runtime configuration changes and process failure may require a restart.
 - `PUT /entities/{locator}` accepts an optional `sourceFile` query parameter for
   Attribute Types, Data Types, Data Sources, Data Source Types, Data Products,
   Zones, Properties and Property Values. It selects the existing collection JSON
-  to append to when `/model/save` runs. The path is relative to the solution
+  to append to when `/model/save` runs. Relative paths start at the solution
   directory and must resolve inside its configured Base directory, refer to an
   existing JSON file, and contain the same entity type as the locator. Invalid
   targets return 400 before changing model state. Without `sourceFile`, creation
@@ -134,24 +135,31 @@ editor. Runtime configuration changes and process failure may require a restart.
   destination. Save metadata under the current name before requesting a rename.
   Saving removes obsolete metadata files and cleans up empty source directories;
   unrelated files keep their source directories in place.
-  Function-directory moves are preflighted and rolled back if
-  the model move fails. Saving a deleted folder also removes child functions.
-  Empty directory cleanup checks each directory after removing its children, so
-  a deleted folder does not remain solely because it contained empty subdirectories.
-- Function source paths are relative to their model entity. Absolute/drive-qualified
-  paths, traversal, empty segments and symlink escapes are rejected.
+  Function files move in the same save as the entity or folder metadata. Until
+  save, the previous files remain readable. Saving a deleted folder also removes child functions.
+  Cleanup removes empty directories below the configured Model or Base root,
+  including external roots. The roots themselves and their parents are preserved.
+- Function source paths resolve from their entity JSON directory, including
+  paths such as `../Shared/normalize.py`. Existing absolute references remain
+  readable. Source writes use the resolved model and base directories as their
+  boundary, including when those directories are configured outside the solution.
 - `POST /functions/{modelEntityId}` accepts `{ "stepNo": 1, "name": "Clean",
   "source": "clean.py", "sourceCode": "..." }`; it creates the transformation and
   source file, or converts a matching non-function step in place, then persists the
-  model. Sources must be relative `.py` paths inside the entity directory, and an
-  existing file is never overwritten.
+  selected entity. New sources must be relative `.py` paths within the model or
+  base directory. An existing file is never overwritten.
 - `DELETE /functions/{modelEntityId}/{stepNo|name}` removes the selected transformation,
-  persists the model and deletes its local source file only when no remaining function
-  references it.
+  persists that entity and deletes its local source file only when no remaining function
+  references it. Reference checks recognize legacy paths. Pending changes to other
+  entities remain unsaved.
 - `GET /solution`, the solution in `GET /solution/full`, and the `PATCH /solution`
   response preserve the path strings stored in the `.dm8s` file.
+- Solution creation accepts internal, parent-relative and absolute settings paths.
+  Relative paths use the descriptor directory. Initialization uses existing base
+  metadata as supplied and leaves existing plugin, template and output directories intact.
 - `PATCH /solution` merges a partial update into the descriptor and validates the whole
-  result before writing. A supplied `generatorTargets` list replaces the existing list.
+  result, including loading the candidate model, before replacing the descriptor.
+  A supplied `generatorTargets` list replaces the existing list.
   Paths are written as supplied, and existing relative or absolute output paths remain
   supported. `schemaVersion` is managed by migrations. The API reloads the active
   solution after a successful update and returns 409 when model changes are pending.
@@ -162,9 +170,40 @@ editor. Runtime configuration changes and process failure may require a restart.
   no surviving entity uses. Missing files are tolerated; shared files, sources
   outside the entity directory and unrelated files are retained. Rename/move copies
   count as surviving entities. Only empty directories are removed afterwards.
-- Desktop function source creation, update, move and deletion use the Function API.
-  Existing direct or legacy source files cause a conflict without overwriting
-  content or committing the transformation change.
+- One model save journals its affected JSON and Function files. A write failure
+  restores those files. Loading the same descriptor recovers an interrupted save
+  from its journal, using the configured Model and Base roots. Directory cleanup
+  runs after the save has committed.
+- The lock coordinates DataM8 processes on the same host when they use the same
+  resolved descriptor and system temporary directory. Concurrent writes to shared
+  Model or Base directories through different descriptors are unsupported.
+  Nested descriptors resolve relative paths from their own directories and can
+  reference shared files. File fingerprints detect changes before a save.
+  External editors can still write independently of the lock.
+- A save or Function write returns `409` (`conflict`) when an affected file or
+  the loaded solution descriptor changed on disk. `details.files` identifies the
+  conflicting paths. Reload the solution and reapply the changes before retrying.
+  Base renames and moves that rewrite references also check for changes in the
+  set of model and base JSON files. Single entity and folder moves validate all
+  targets before marking any entities changed. A collision preserves pending edits.
+- Function move requests stage the new path for the next `/model/save`. A source
+  still referenced after the save is kept. The destination must be under the
+  configured model or base directory. A move cannot replace a source
+  that another function still uses. Function source updates replace the file
+  atomically and leave pending model changes unsaved. Source updates return
+  `409` while a Function move affecting that source is pending. Commit the
+  move with `POST /model/save` before retrying the update.
+  A normal `POST /model/reload` also returns `409` while a move is pending.
+  `POST /model/reload?force=true` discards it.
+- `POST /model/generate` reads the active in-memory model. With a pending Function
+  move, `get_function()` reads the old source and reports the staged destination.
+  Payloads that open the new path on disk need the move saved first.
+- Clean generation rejects output paths that could replace the solution or its
+  model, base, plugin, diagram, generator source or Git directories. Dedicated
+  internal and external output directories are supported. Each payload must write
+  within its output directory, including when clean generation is disabled.
+- Existing direct or legacy source files cause a create conflict. The existing
+  contents and transformation stay as they were.
 - Built-in plugin IDs use `builtin:*`, for example `builtin:SQLServer`.
 - Preview requires the plugin capability `previewData`.
 
@@ -281,6 +320,7 @@ editor. Runtime configuration changes and process failure may require a restart.
 
 - `solution`: parsed solution metadata.
 - `base_entities`: typed base entity wrappers (`entity` contains the typed entity).
+- `empty_base_collections`: valid empty base collections with `entityType` and `sourceFile`, so clients can retain empty files after reload.
 - `model_entities`: model entity wrappers; `locator` is a locator object.
 - `folder_entities`: folder entity wrappers from the loaded model.
 

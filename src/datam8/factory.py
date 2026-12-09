@@ -30,6 +30,7 @@ from datam8.errors import (
     NotSupportedModelVersionError,
     PropertiesNotResolvedError,
 )
+from datam8.utils.file_safety import recover_model_save, solution_lock
 from datam8_model import data_source as ds
 from datam8_model import folder as f
 from datam8_model import solution as s
@@ -129,6 +130,13 @@ def create_model(solution_path: pathlib.Path | None = None, /) -> model.Model:
 
 
 async def load_model(solution_path: pathlib.Path, /) -> model.Model:
+    with solution_lock(solution_path):
+        recover_model_save(solution_path)
+        return await load_model_from_descriptor(solution_path)
+
+
+async def load_model_from_descriptor(solution_path: pathlib.Path, /) -> model.Model:
+    """Load a descriptor in the current solution directory under the caller's lock."""
     ensure_utf8_solution(solution_path)
     _model = await parser.parse_full_solution_async(solution_path)
     create_undefined_folders(_model)
@@ -239,8 +247,7 @@ def create_undefined_folders(_model: model.Model, /):
                 continue
 
             source_file_path = pathlib.Path(
-                config.solution_folder_path,
-                _model.solution.modelPath,
+                _model.model_roots[1],
                 *ploc.folders,
                 ploc.entityName,
                 ".properties.json",

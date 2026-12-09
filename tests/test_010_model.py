@@ -16,6 +16,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+from pathlib import Path
 from types import MethodType
 
 import pytest
@@ -26,6 +27,7 @@ from datam8 import errors
 from datam8.model import EntityWrapper, Locator, Model
 from datam8_model.base import EntityType
 from datam8_model.data_product import DataModule
+from datam8_model.property import PropertyValue
 
 
 @pytest_cases.parametrize_with_cases("attribute", cases=CasesModel, glob="*_attributes")
@@ -77,6 +79,33 @@ def test_locator_comparison(test_case: tuple[str, str, bool]):
     )
 
 
+def test_full_property_value_update_removes_omitted_extra_fields():
+    wrapper = EntityWrapper(
+        locator=Locator("propertyValues", ["Tier"], "Silver"),
+        source_file=Path("PropertyValues.json"),
+        entity=PropertyValue(name="Silver", property="Tier", attr_1="fixture"),
+    )
+
+    wrapper.update(
+        name="Silver",
+        property="Tier",
+        displayName="Updated",
+        default=False,
+        properties=[],
+    )
+    assert wrapper.entity.attr_1 == "fixture"
+
+    wrapper.update(
+        replace_extra_fields=True,
+        name="Silver",
+        property="Tier",
+        displayName="Updated",
+        default=False,
+        properties=[],
+    )
+    assert "attr_1" not in (wrapper.entity.__pydantic_extra__ or {})
+
+
 @pytest_cases.parametrize_with_cases("input", cases=CasesEntityLookup, glob="*_dict_valid")
 def test_get_entity_dict(input: tuple[str, list[str]], model: Model):
     model.resolve()
@@ -110,14 +139,7 @@ def test_get_entities(model: Model):
     assert len(entities) > 0
 
 
-def test_move_entities(model: Model, monkeypatch: pytest.MonkeyPatch):
-    # Keep the shared solution fixture untouched. This test verifies the model
-    # move itself; moving function source files is covered by the function API.
-    monkeypatch.setattr(
-        "datam8.model.model.functions.move_functions",
-        lambda *args, **kwargs: None,
-    )
-
+def test_move_entities(model: Model):
     wrapper = next(model.modelEntities.values())
     new_locator = Locator(
         entityType=wrapper.locator.entityType,

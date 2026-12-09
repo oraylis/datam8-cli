@@ -6,7 +6,9 @@ from fastapi.testclient import TestClient
 
 from datam8 import config, factory
 from datam8.api.app import create_app
+from datam8.errors import Datam8Error
 from datam8.model import Locator
+from datam8.model.model import EntityFileRef
 
 
 @pytest.fixture
@@ -195,6 +197,151 @@ def test_property_value_change_api_preserves_other_properties(
     assert list(base_path.rglob("*.json")) == [source]
 
 
+def test_property_value_update_modes_preserve_and_remove_extra_fields(
+    rename_solution, monkeypatch
+):
+    source = rename_solution.parent / "Base" / "PropertyValues.json"
+    source.write_text(
+        json.dumps(
+            {
+                "type": "propertyValues",
+                "propertyValues": [
+                    {
+                        "property": "write_mode",
+                        "name": "Default",
+                        "displayName": "Original",
+                        "attr_1": "keep-unless-deleted",
+                        "attr_2": "keep-unless-replaced",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(factory, "_model", asyncio.run(factory.load_model(rename_solution)))
+    client = TestClient(create_app())
+    locator = "/entities/propertyValues/write_mode/Default"
+    required_fields = {
+        "property": "write_mode",
+        "name": "Default",
+        "displayName": "Updated",
+        "default": False,
+        "properties": [],
+    }
+
+    # Even though this partial PATCH includes every required model field, omitted dynamic fields
+    # remain unchanged unless the caller explicitly requests their replacement or deletion.
+    response = client.patch(locator, json=required_fields)
+    assert response.status_code == 200, response.text
+    entity = response.json()["item"]["entity"]
+    assert entity["attr_1"] == "keep-unless-deleted"
+    assert entity["attr_2"] == "keep-unless-replaced"
+
+    response = client.patch(
+        locator,
+        params=[("deleteExtraFields", "attr_1")],
+        json=required_fields,
+    )
+    assert response.status_code == 200, response.text
+    entity = response.json()["item"]["entity"]
+    assert "attr_1" not in entity
+    assert entity["attr_2"] == "keep-unless-replaced"
+
+    response = client.patch(
+        locator,
+        params={"replaceExtraFields": "true"},
+        json=required_fields,
+    )
+    assert response.status_code == 200, response.text
+    entity = response.json()["item"]["entity"]
+    assert "attr_1" not in entity
+    assert "attr_2" not in entity
+
+    assert client.post("/model/save").status_code == 204
+    saved = json.loads(source.read_text(encoding="utf-8"))["propertyValues"][0]
+    assert saved["name"] == "Default"
+    assert saved["property"] == "write_mode"
+    assert saved["displayName"] == "Updated"
+    assert "attr_1" not in saved
+    assert "attr_2" not in saved
+
+
+def test_renaming_property_moves_its_values_and_updates_references(rename_solution):
+    base_path = rename_solution.parent / "Base"
+    (base_path / "Properties.json").write_text(
+        json.dumps(
+            {
+                "type": "properties",
+                "properties": [
+                    {"name": "Tier", "displayName": "Tier"},
+                    {"name": "Category", "displayName": "Category"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    values_file = base_path / "PropertyValues.json"
+    values_file.write_text(
+        json.dumps(
+            {
+                "type": "propertyValues",
+                "propertyValues": [
+                    {"property": "Tier", "name": "Silver"},
+                    {"property": "Tier", "name": "Gold"},
+                    {"property": "Category", "name": "Retail"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    entity_file = rename_solution.parent / "Model" / "Customer.json"
+    entity_file.write_text(
+        json.dumps(
+            {
+                "id": 1,
+                "name": "Customer",
+                "attributes": [
+                    {
+                        "ordinalNumber": 1,
+                        "name": "Id",
+                        "attributeType": "ID",
+                        "dataType": {"type": "int", "nullable": False},
+                        "history": "SCD0",
+                        "dateAdded": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "properties": [{"property": "Tier", "value": "Silver"}],
+                "sources": [],
+                "transformations": [],
+                "relationships": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    model = asyncio.run(factory.load_model(rename_solution))
+
+    model.rename_entity("properties/Tier", "Classification")
+    assert model.propertyValues["Classification/Silver"].entity.property == "Classification"
+    assert model.propertyValues["Classification/Gold"].entity.property == "Classification"
+    assert model.propertyValues["Tier/Silver"].is_deleted
+    assert model.modelEntities.get_all()[0].entity.properties[0].property == "Classification"
+
+    model.save()
+    assert json.loads(values_file.read_text(encoding="utf-8"))["propertyValues"] == [
+        {"property": "Classification", "name": "Silver"},
+        {"property": "Classification", "name": "Gold"},
+        {"property": "Category", "name": "Retail"},
+    ]
+    assert json.loads(entity_file.read_text(encoding="utf-8"))["properties"] == [
+        {"property": "Classification", "value": "Silver"}
+    ]
+
+    reloaded = asyncio.run(factory.load_model(rename_solution))
+    assert reloaded.propertyValues["Classification/Silver"].entity.property == "Classification"
+    assert not reloaded.has_locator("propertyValues/Tier/Silver")
+    assert reloaded.modelEntities.get_all()[0].entity.properties[0].property == "Classification"
+
+
 def test_base_move_to_different_folder_still_changes_source(rename_solution):
     source = rename_solution.parent / "Base" / "Custom.json"
     source.write_text(
@@ -212,3 +359,202 @@ def test_base_move_to_different_folder_still_changes_source(rename_solution):
     assert moved.source_file == target
     assert target.is_file()
     assert not source.exists()
+
+
+class InterruptedSave(BaseException):
+    """Simulate interruption without running the normal write-error rollback."""
+
+
+def test_stale_base_file_conflicts_even_when_editing_different_rows(rename_solution):
+    base = rename_solution.parent / "Base/Properties.json"
+    base.write_text(
+        json.dumps(
+            {
+                "type": "properties",
+                "properties": [{"name": name, "displayName": name} for name in ("First", "Second")],
+            }
+        ),
+        encoding="utf-8",
+    )
+    first = asyncio.run(factory.load_model(rename_solution))
+    stale = asyncio.run(factory.load_model(rename_solution))
+    first.rename_entity("properties/First", "NewFirst")
+    first.save()
+    before = base.read_bytes()
+    stale.rename_entity("properties/Second", "NewSecond")
+    with pytest.raises(Datam8Error) as error:
+        stale.save()
+    assert error.value.code == "conflict"
+    assert error.value.details["files"] == [str(base)]
+    assert base.read_bytes() == before
+    assert stale.properties["NewSecond"].has_changed
+
+
+@pytest.mark.parametrize("filename", ["Properties.json", "Custom/Nested/Properties.json"])
+def test_delete_last_collection_keeps_empty_base_collection(rename_solution, filename):
+    parent = rename_solution.parent
+    root = parent / "Solution"
+    root.mkdir()
+    descriptor = rename_solution.rename(root / rename_solution.name)
+    base = parent / "Base"
+    data = json.loads(descriptor.read_bytes())
+    descriptor.write_text(
+        json.dumps({**data, "basePath": base.as_posix(), "modelPath": "../Model"}),
+        encoding="utf-8",
+    )
+    collection = base / filename
+    collection.parent.mkdir(parents=True, exist_ok=True)
+    collection.write_text(
+        json.dumps({"type": "properties", "properties": [{"name": "Mode", "displayName": "Mode"}]}),
+        encoding="utf-8",
+    )
+    (collection.parent / "Empty/Nested").mkdir(parents=True)
+    (parent / "Outside/Empty").mkdir(parents=True)
+    model = asyncio.run(factory.load_model(descriptor))
+
+    model.delete_entities("properties/Mode")
+    model.save()
+
+    assert base.is_dir()
+    assert json.loads(collection.read_text(encoding="utf-8")) == {
+        "type": "properties",
+        "properties": [],
+    }
+    assert (parent / "Outside/Empty").is_dir()
+
+
+@pytest.mark.parametrize("event", ["new", "changed", "removed"])
+def test_base_rename_conflicts_after_other_model_changes_reference_set(rename_solution, event):
+    root = rename_solution.parent
+    prop = root / "Base/Properties.json"
+    prop.write_text(
+        json.dumps(
+            {
+                "type": "properties",
+                "properties": [{"name": "Mode", "displayName": "Mode"}],
+            }
+        )
+    )
+    (root / "Base/PropertyValues.json").write_text(
+        json.dumps(
+            {
+                "type": "propertyValues",
+                "propertyValues": [{"property": "Mode", "name": "Original"}],
+            }
+        )
+    )
+    new_entity = {
+        "id": 1,
+        "name": "Customer",
+        "sources": [],
+        "transformations": [],
+        "relationships": [],
+        "attributes": [
+            {
+                "ordinalNumber": 1,
+                "name": "Id",
+                "attributeType": "ID",
+                "dataType": {"type": "int", "nullable": False},
+                "dateAdded": "2026-01-01T00:00:00Z",
+            }
+        ],
+    }
+    (root / "Base/Zones.json").write_text(
+        json.dumps(
+            {
+                "type": "zones",
+                "zones": [{"name": "Core", "targetName": "core", "displayName": "Core"}],
+            }
+        )
+    )
+    entity = root / "Model/Core/Customer.json"
+    entity.parent.mkdir()
+    if event != "new":
+        entity.write_text(json.dumps(new_entity))
+    first = asyncio.run(factory.load_model(rename_solution))
+    stale = asyncio.run(factory.load_model(rename_solution))
+    properties = [{"property": "Mode", "value": "Original"}]
+    if event == "new":
+        first.add_entity("modelEntities/Core/Customer", {**new_entity, "properties": properties})
+    elif event == "changed":
+        first.modelEntities["Core/Customer"].update(properties=properties)
+    else:
+        first.delete_entities("modelEntities/Core/Customer")
+    first.save()
+    before = {path: path.read_bytes() for path in root.rglob("*.json")}
+    stale.rename_entity("properties/Mode", "Renamed")
+    with pytest.raises(Datam8Error) as error:
+        stale.save()
+    assert error.value.code == "conflict"
+    assert error.value.details["files"] == [str(entity)]
+    assert stale.properties["Renamed"].has_changed
+    assert {path: path.read_bytes() for path in root.rglob("*.json")} == before
+
+
+@pytest.mark.parametrize("failure", [OSError, InterruptedSave], ids=["write-error", "interrupted"])
+def test_model_save_restores_files_after_partial_rename(rename_solution, monkeypatch, failure):
+    root = rename_solution.parent
+    source = root / "Base/PropertyValues.json"
+    source.write_text(
+        json.dumps(
+            {
+                "type": "propertyValues",
+                "propertyValues": [{"property": "mode", "name": "Original"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reference = root / "Model/Customer.json"
+    reference.write_text(
+        json.dumps(
+            {
+                "id": 1,
+                "name": "Customer",
+                "sources": [],
+                "transformations": [],
+                "attributes": [
+                    {
+                        "ordinalNumber": 1,
+                        "name": "Id",
+                        "attributeType": "ID",
+                        "dataType": {"type": "int", "nullable": False},
+                        "dateAdded": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "relationships": [],
+                "properties": [{"property": "mode", "value": "Original"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    originals = {path: path.read_bytes() for path in (source, reference)}
+    model = asyncio.run(factory.load_model(rename_solution))
+    model.rename_entity("propertyValues/mode/Original", "Renamed")
+    pending = model.get_unsaved_entities()
+    update = EntityFileRef.update
+    writes = []
+
+    def fail_second_write(self, *, wrappers, deleted=()):
+        if wrappers:
+            if writes:
+                raise failure("second file failed")
+            writes.append(self.file_path)
+        return update(self, wrappers=wrappers, deleted=deleted)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(EntityFileRef, "update", fail_second_write)
+        with pytest.raises(failure, match="second file failed"):
+            model.save()
+    assert len(writes) == 1
+    assert model.get_unsaved_entities() == pending
+
+    if failure is InterruptedSave:
+        first = writes[0]
+        assert first.read_bytes() != originals[first]
+        model = asyncio.run(factory.load_model(rename_solution))
+        assert model.has_locator("propertyValues/mode/Original")
+        model.rename_entity("propertyValues/mode/Original", "Renamed")
+    assert all(path.read_bytes() == contents for path, contents in originals.items())
+    model.save()
+    assert json.loads(source.read_bytes())["propertyValues"][0]["name"] == "Renamed"
+    assert json.loads(reference.read_bytes())["properties"][0]["value"] == "Renamed"

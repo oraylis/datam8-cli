@@ -45,10 +45,17 @@ async def get_entities(locator: str = "/") -> MultiItemResponse[model.EntityWrap
 
 @entities_router.patch("/{locator:path}")
 async def patch_entity(
-    patch: dict[str, Any], locator: str
+    patch: dict[str, Any],
+    locator: str,
+    replace_extra_fields: Annotated[bool, Query(alias="replaceExtraFields")] = False,
+    delete_extra_fields: Annotated[list[str] | None, Query(alias="deleteExtraFields")] = None,
 ) -> SingleItemResponse[model.EntityWrapperVariant]:
     wrapper = factory.get_model().get_entity_by_locator(locator)
-    wrapper.update(**patch)
+    wrapper.update(
+        **patch,
+        replace_extra_fields=replace_extra_fields,
+        delete_extra_fields=delete_extra_fields or [],
+    )
     return SingleItemResponse(item=wrapper)
 
 

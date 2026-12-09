@@ -150,7 +150,7 @@ class PluginManager:
         """
         Load plugins from a solution's plugin directory into this PluginManager.
         """
-        plugins_path = config.solution_folder_path / solution.pluginsPath
+        plugins_path = config.resolve_solution_path(solution.pluginsPath)
         logger.debug("Plugins directory: %s", plugins_path.as_posix())
         manifests: dict[str, PluginManifest] = {}
         for file in plugins_path.glob("**/*.json"):

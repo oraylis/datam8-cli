@@ -26,14 +26,20 @@ well as reading and writing of the corresponding source files.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, SkipValidation
 
 from datam8 import logging
 from datam8.model import EntityWrapper, Locator
+from datam8.utils import relative_path
+from datam8.utils.file_safety import atomic_write
 from datam8_model import model as m
+
+if TYPE_CHECKING:
+    from datam8.model import Model
 
 __all__ = ["get_functions", "get_function", "update_function", "Function"]
 logger = logging.getLogger(__name__)
@@ -46,7 +52,7 @@ def _build_source_file_path(
     source = transformation.function.source
     directory = wrapper.source_file.parent.resolve()
     path = (directory / source).resolve()
-    if not path.exists() and Path(source).name == source:
+    if path not in wrapper._function_moves and not path.exists() and Path(source).name == source:
         for name in (wrapper.entity.name, wrapper.source_file.stem):
             fallback = (directory / name / source).resolve()
             if fallback.is_file() and fallback.is_relative_to(directory):
@@ -101,37 +107,34 @@ def get_function(wrapper: EntityWrapper[m.ModelEntity], /, step_no_or_name: int 
     NotImplementedError
         If the matching transformation is not of kind `FUNCTION`.
     """
-    assert isinstance(wrapper.entity, m.ModelEntity)
+    transformation = find_transformation(wrapper, step_no_or_name)
+    source_file_path = _build_source_file_path(wrapper, transformation)
+    function = Function.from_path(
+        wrapper.locator,
+        wrapper._function_moves.get(source_file_path, source_file_path),
+        transformation,
+    )
+    function.source_file_path = source_file_path
+    return function
 
-    possible_functions = [
-        func
-        for func in wrapper.entity.transformations
-        if isinstance(step_no_or_name, int)
-        and func.stepNo == step_no_or_name
-        or isinstance(step_no_or_name, str)
-        and func.name == step_no_or_name
+
+def find_transformation(
+    wrapper: EntityWrapper[m.ModelEntity],
+    selector: int | str,
+) -> m.ModelTransformation:
+    candidates = [
+        t
+        for t in wrapper.entity.transformations
+        if (t.stepNo if isinstance(selector, int) else t.name) == selector
     ]
-
-    if len(possible_functions) != 1:
-        raise ValueError(
-            f"No unique function found for the provided step or name: {step_no_or_name}"
-        )
-    else:
-        transformation = possible_functions[0]
-
-    if transformation.kind == m.TransformationKind.FUNCTION:
-        assert (
-            # defined by json schema if it is a function
-            transformation.function is not None
-        )
-
-        source_file_path = _build_source_file_path(wrapper, possible_functions[0])
-    else:
+    if len(candidates) != 1:
+        raise ValueError(f"No unique function found for the provided step or name: {selector}")
+    transformation = candidates[0]
+    if transformation.kind != m.TransformationKind.FUNCTION or transformation.function is None:
         raise NotImplementedError(
             f"Transformations of type {transformation.kind.value} are not implemented."
         )
-
-    return Function.from_path(wrapper.locator, source_file_path, transformation)
+    return transformation
 
 
 def update_function(
@@ -139,161 +142,100 @@ def update_function(
     /,
     step_no_or_name: int | str,
     content: str,
+    *,
+    model: Model | None = None,
 ) -> None:
+    """Update a model Function through its owning model.
+
+    The active factory model is used by default. Pass the owning model
+    explicitly when working with an independently loaded solution.
     """
-    Update the source code of a transformation function of a model entity.
+    if model is None:
+        from datam8.factory import get_model
 
-    The updated source code is written back to the function's source file.
-
-    Parameters
-    ----------
-    wrapper : `EntityWrapper[ModelEntity]`
-        The wrapper of the entity owning the function.
-    step_no : `int | None`
-        The step number of the transformation. At least `step_no` or `name` must be provided.
-    content : `str`
-        The new source code of the function.
-    name : `str | None`, optional
-        The name of the transformation function.
-    """
-    func = get_function(wrapper, step_no_or_name)
-    func.source_code = content
-    func.to_path(_build_source_file_path(wrapper, func.transformation))
+        model = get_model()
+    model.update_function(wrapper, step_no_or_name, content)
 
 
-def move_function(
+def source_paths(wrapper: EntityWrapper[m.ModelEntity]) -> Iterator[Path]:
+    for transformation in wrapper.entity.transformations:
+        if transformation.kind == m.TransformationKind.FUNCTION and transformation.function:
+            yield _build_source_file_path(wrapper, transformation)
+
+
+def persisted_source_paths(file: Path) -> Iterator[Path]:
+    wrapper = EntityWrapper[m.ModelEntity](
+        entity=m.ModelEntity.from_json_file(file),
+        locator=Locator.from_path("modelEntities"),
+        source_file=file,
+    )
+    return source_paths(wrapper)
+
+
+def pending_moves(wrapper: EntityWrapper[m.ModelEntity]) -> Iterator[tuple[Path, Path]]:
+    for target in source_paths(wrapper):
+        if (source := wrapper._function_moves.get(target)) is not None:
+            yield target, source
+
+
+def move_destination(
+    wrapper: EntityWrapper[m.ModelEntity], transformation: m.ModelTransformation, path: str
+) -> Path:
+    candidate = transformation.model_copy(deep=True)
+    assert candidate.function is not None
+    candidate.function.source = path
+    return _build_source_file_path(wrapper, candidate)
+
+
+def stage_function_move(
     wrapper: EntityWrapper[m.ModelEntity],
     transformation: m.ModelTransformation,
-    /,
-    new_path: Path,
+    source: Path,
+    destination: Path,
     *,
+    directory: Path,
     force: bool = False,
 ) -> None:
-    assert transformation.kind == m.TransformationKind.FUNCTION
     assert transformation.function is not None
-
-    current_path = _build_source_file_path(wrapper, transformation)
-
-    new_path = new_path.resolve()
-    new_path_relative = new_path.relative_to(wrapper.source_file.parent.resolve(), walk_up=True)
-
-    if current_path == new_path:
-        return
-
-    if new_path.exists() and not force:
-        raise FileExistsError("Target function file already exists")
-
-    new_path.parent.mkdir(parents=True, exist_ok=True)
-    current_path.replace(new_path)
-
-    # update the wrapper so that is marked for change
-    transformation.function.source = new_path_relative.as_posix()
+    original = wrapper._function_moves.get(source, source)
+    previous = wrapper._function_moves.get(destination)
+    if destination != source:
+        if previous is not None and previous != original or destination.exists() and not force:
+            raise FileExistsError(f"Target function file already exists: {destination}")
+        if original != destination:
+            wrapper._function_moves[destination] = original
+        else:
+            wrapper._function_moves.pop(destination, None)
+    transformation.function.source = relative_path(destination, directory).as_posix()
     wrapper._changed = True
 
 
-def prepare_function_moves(
+def stage_entity_functions(
     wrapper: EntityWrapper[m.ModelEntity],
-    /,
-    new_path: Path,
+    destination_directory: Path,
     *,
-    force: bool = False,
-    source_file_overwrite: Path | None = None,
-) -> list[FunctionMove]:
-    """
-    Prepares and validates from where to where functions need to be moved for specific wrapper. This
-    allows to separately prepare and actually move the functions.
-
-    Additionally, this allows to provide a different wrapper when executing the move, which is
-    neceddary to calculate the correct relative paths when the whole entity is being moved.
-    """
-    if new_path.is_file():
-        raise ValueError(
-            "When moving all transformations for an entity, `new_path` cannot be a file"
-        )
-
-    source_file_directory = wrapper.source_file.parent.resolve()
-    to_move = []
-    for transformation in wrapper.entity.transformations:
-        if transformation.kind != m.TransformationKind.FUNCTION or transformation.function is None:
-            continue
-        src = _build_source_file_path(wrapper, transformation)
-        # Sources above the entity directory are shared and stay in place.
-        trg = (
-            (new_path / src.relative_to(source_file_directory)).resolve()
-            if src.is_relative_to(source_file_directory)
-            else None
-        )
-        to_move.append(FunctionMove(transformation, src, trg))
-
-    # in case a non-builtin transformation already exists raise an error
-    # non-builtins will not be moved, so can be ignored
-    existing_transformations = [
-        mv
-        for mv in to_move
-        if mv.transformation.kind != m.TransformationKind.BUILTIN
-        and mv.trg is not None
-        and mv.src != mv.trg
-        and mv.trg.exists()
-    ]
-    if not force and len(existing_transformations) > 0:
-        raise FileExistsError(
-            "One of the transformations to be moved already exists: "
-            + ", ".join([mv.src.resolve().as_posix() for mv in existing_transformations])
-        )
-
-    # in case the wrapper source file path was overwritten, adapt the transformation function
-    # sources to be relative to the overwrite loation, NOT the input wrapper location
-    if source_file_overwrite is not None:
-        for t, src, _ in to_move:
-            if t.function is not None and t.kind == m.TransformationKind.FUNCTION:
-                t.function.source = src.relative_to(
-                    source_file_overwrite.parent.resolve(), walk_up=True
-                ).as_posix()
-
-    logger.debug("Detected %s functions to move for '%s'", len(to_move), wrapper.locator)
-
-    return to_move
-
-
-def move_functions(
-    wrapper: EntityWrapper[m.ModelEntity],
-    /,
-    new_path: Path,
-    *,
-    force: bool = False,
-    to_move: list[FunctionMove] | None = None,
+    check_destination: Callable[[Path], None],
+    force: bool,
 ) -> None:
-    """
-    Move all functions of a specific model entity to a new directory.
-
-    This will prepare and validate the possible functions to move. Optionally, provide a
-    pre-validated list of :class:`FunctionMove` objects that will be execute relative to the
-    provided wrapper.
-    """
-    to_move = prepare_function_moves(wrapper, new_path, force=force) if to_move is None else to_move
-    result: list[str | None] = [None for _ in range(len(to_move))]
-
-    for idx, (t, src, trg) in enumerate(to_move):
-        if src == trg or (trg is None and t.function is None):
-            result[idx] = "skipped - not a function"
-        elif trg is None:
-            result[idx] = f"shared transformation - updated path to {trg}"
-        else:
-            move_function(wrapper, t, new_path=trg, force=force)
-            result[idx] = f"moved to {trg}"
-
-    for idx, r in enumerate(result):
-        logger.debug("%s. %s: %s", idx, to_move[idx][0].name, r)
-
-    logger.info("Moved %s functions", len([s for s in result if s == "moved"]))
-
-
-class FunctionMove(NamedTuple):
-    transformation: m.ModelTransformation
-    src: Path
-    "This is mostly informative and for calculation purposes"
-    trg: Path | None
-    "If trg is None this move will be a simple path update, no file will actually be moved"
+    """Rebase references on a prepared entity and stage copies of its local sources."""
+    source_directory = wrapper.source_file.parent.resolve()
+    for transformation in wrapper.entity.transformations:
+        if transformation.kind != m.TransformationKind.FUNCTION or not transformation.function:
+            continue
+        source = _build_source_file_path(wrapper, transformation)
+        destination = source
+        if source.is_relative_to(source_directory):
+            destination = (destination_directory / source.relative_to(source_directory)).resolve()
+        if source != destination:
+            check_destination(destination)
+        stage_function_move(
+            wrapper,
+            transformation,
+            source,
+            destination,
+            directory=destination_directory,
+            force=force,
+        )
 
 
 class Function(BaseModel):
@@ -343,12 +285,11 @@ class Function(BaseModel):
 
     def to_path(self, path: Path) -> None:
         """
-        Write the source code of the function to a file.
+        Export the source text to a file. Use `update_function` for model sources.
 
         Parameters
         ----------
         path : `pathlib.Path`
             The path of the file to write the source code to.
         """
-        with open(path, mode="w", encoding="UTF-8") as file:
-            file.write(self.source_code)
+        atomic_write(path, self.source_code.encode("utf-8"))

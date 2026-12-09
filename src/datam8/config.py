@@ -48,6 +48,10 @@ def get_name() -> str:
     return solution_path.name.removesuffix(".dm8s")
 
 
+def resolve_solution_path(path: Path, *, root: Path | None = None) -> Path:
+    return ((solution_folder_path if root is None else root) / path).resolve()
+
+
 def set_solution(path: str | Path) -> None:
     """
     Configures the solution to be used within the library.
@@ -59,7 +63,7 @@ def set_solution(path: str | Path) -> None:
         was provided it need to contain only a single .dm8s file.
     """
     global solution_path, solution_folder_path
-    search_path = Path(path).expanduser()
+    search_path = Path(path).expanduser().resolve()
     if not search_path.exists():
         raise errors.Datam8NotFoundError(
             message="Solution path does not exist.",

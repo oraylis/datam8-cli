@@ -4,14 +4,14 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 from fastapi.testclient import TestClient
 from test_016_base_creation import BASE_ITEMS
 from typer.testing import CliRunner
 
-from datam8 import config, factory, solution
+from datam8 import config, factory, solution, utils
 from datam8.api.app import create_app
 from datam8.app import app
 
@@ -190,7 +190,7 @@ def test_function_lifecycle_and_folder_move(workspace):
         run(workspace, "functions", "show", locator, "--name", "Clean")["item"]["sourceCode"]
         == "# changed\n"
     )
-    run(workspace, "functions", "move", locator, "../escape.py", "--name", "Clean", code=2)
+    run(workspace, "functions", "move", locator, "../../../escape.py", "--name", "Clean", code=2)
     run(workspace, "functions", "delete", locator, "--name", "Clean")
     assert not list((workspace.parent / "model").rglob("*.py"))
     run(workspace, "create", "folders/Raw/Folder", "--data", '{"id":101}')
@@ -209,6 +209,162 @@ def test_cli_and_api_updates_persist_the_same_payload(workspace):
     assert client.post("/model/save").status_code == 204
     assert (workspace.parent / "model/Raw/ApiFolder/.properties.json").is_file()
     assert run(workspace, "show", "dataTypes/int")["item"]["data"]["displayName"] == "API"
+
+
+def test_api_save_detects_write_from_separate_cli_process(workspace, monkeypatch):
+    locator = "modelEntities/Raw/Customer"
+    run(workspace, "create", locator, "--data", json.dumps(entity_data()))
+    monkeypatch.setattr(factory, "_model", None)
+    factory.create_model()
+    client = TestClient(create_app())
+    assert (
+        client.patch(f"/entities/{locator}", json={"displayName": "API pending"}).status_code == 200
+    )
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "datam8",
+            "update",
+            locator,
+            "-s",
+            str(workspace),
+            "--data",
+            json.dumps({"displayName": "CLI saved"}),
+            "--json",
+        ],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert json.loads(process.stdout)["ok"]
+    response = client.post("/model/save")
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "conflict"
+    entity = factory.get_model().modelEntities["Raw/Customer"]
+    assert json.loads(entity.source_file.read_bytes())["displayName"] == "CLI saved"
+    assert entity.has_changed and entity.entity.displayName == "API pending"
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_external_cli_and_api_receipts(tmp_path, monkeypatch, absolute):
+    workspace = tmp_path / "Solution/External.dm8s"
+    base = tmp_path / "shared/Base"
+    model = tmp_path / "shared/Model"
+    settings = {
+        "basePath": base.as_posix() if absolute else "../shared/Base",
+        "modelPath": model.as_posix() if absolute else "../shared/Model",
+    }
+
+    def cli(*args):
+        process = subprocess.run(
+            [sys.executable, "-m", "datam8", *args, "-s", str(workspace), "--json"],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+        )
+        return json.loads(process.stdout)
+
+    cli("init", "External", "--settings", json.dumps(settings))
+    (base / "Zones.json").write_text(
+        json.dumps(
+            {
+                "type": "zones",
+                "zones": [{"name": "Raw", "targetName": "raw", "displayName": "Raw"}],
+            }
+        )
+    )
+    assert cli("show", "zones/Raw")["item"]["sourceFile"] == "../shared/Base/Zones.json"
+    base_file = base / "Zones.json"
+    placement = base_file.as_posix() if absolute else "../shared/Base/Zones.json"
+    base_create = cli(
+        "create",
+        "zones/Other",
+        "--source-file",
+        placement,
+        "--data",
+        '{"targetName":"other","displayName":"Other"}',
+    )
+    assert base_create["files"] == ["../shared/Base/Zones.json"]
+    assert [zone["name"] for zone in json.loads(base_file.read_bytes())["zones"]] == [
+        "Raw",
+        "Other",
+    ]
+    locator = "modelEntities/Raw/Group/Customer"
+    customer = model / "Raw/Group/Customer.json"
+    path = "../shared/Model/Raw/Group/Customer.json"
+    created = cli("create", locator, "--data", json.dumps(entity_data()))
+    assert created["files"] == [path]
+    assert json.loads(customer.read_bytes())["name"] == "Customer"
+    assert cli("list", "modelEntities")["items"][0]["sourceFile"] == path
+    assert cli("show", locator)["item"]["sourceFile"] == path
+    assert cli("update", locator, "--data", '{"displayName":"External"}')["files"] == [path]
+    assert json.loads(customer.read_bytes())["displayName"] == "External"
+
+    source = model / "Shared/clean.py"
+    receipt = "../shared/Model/Shared/clean.py"
+    result = cli(
+        "functions",
+        "create",
+        locator,
+        "--step-no",
+        "1",
+        "--name",
+        "Clean",
+        "--source",
+        "../../Shared/clean.py",
+        "--code",
+        "# hello",
+    )
+    assert receipt in result["files"] and source.read_bytes() == b"# hello"
+    assert cli("functions", "list", locator)["items"][0]["sourceFile"] == receipt
+    assert cli("functions", "show", locator, "--step-no", "1")["item"]["sourceCode"] == "# hello"
+    assert cli("functions", "update", locator, "--step-no", "1", "--code", "# updated")[
+        "files"
+    ] == [receipt]
+    assert source.read_bytes() == b"# updated"
+    result = cli("functions", "move", locator, "../../Shared/new.py", "--step-no", "1")
+    moved_source = source.with_name("new.py")
+    assert "../shared/Model/Shared/new.py" in result["files"]
+    assert moved_source.read_bytes() == b"# updated"
+    assert not source.exists()
+    target_locator = "modelEntities/Raw/Other/Customer"
+    target = model / "Raw/Other/Customer.json"
+    assert locator in cli("move", locator, target_locator)["deleted"]
+    assert not customer.exists() and target.is_file()
+    assert (
+        cli("functions", "show", target_locator, "--name", "Clean")["item"]["sourceCode"]
+        == "# updated"
+    )
+    assert cli("functions", "delete", target_locator, "--name", "Clean")["changed"] == [
+        target_locator
+    ]
+    assert json.loads(target.read_bytes())["transformations"] == []
+    assert moved_source.read_bytes() == b"# updated"
+
+    monkeypatch.setattr(config, "solution_folder_path", workspace.parent)
+    monkeypatch.setattr(config, "solution_path", workspace)
+    monkeypatch.setattr(config, "lazy", True)
+    monkeypatch.setattr(factory, "_model", None)
+    factory.create_model()
+    client = TestClient(create_app())
+    entity_id = created["item"]["id"]
+    response = client.post(
+        f"/functions/{entity_id}",
+        json={"stepNo": 2, "name": "Local", "source": "local.py", "sourceCode": "# API"},
+    )
+    assert response.status_code == 204, response.text
+    assert target.with_name("local.py").read_bytes() == b"# API"
+    assert client.delete(f"/functions/{entity_id}/2").status_code == 204
+    assert not target.with_name("local.py").exists()
+    assert target_locator in cli("delete", target_locator)["deleted"]
+    assert not target.exists()
+
+
+def test_relative_paths_across_windows_drives():
+    path = PureWindowsPath("D:/Metadata/Model/Customer.json")
+    assert utils.relative_path(path, PureWindowsPath("C:/Workspace")) == path
 
 
 def test_process_json_stdout_exit_codes_and_schema(workspace):
@@ -313,6 +469,27 @@ def test_solution_update_cli_and_api_share_validation(workspace, monkeypatch):
     assert response.json()["generatorTargets"][0]["name"] == "api"
     assert factory.get_model().solution.generatorTargets[0].name == "api"
     assert json.loads(workspace.read_text(encoding="utf-8"))["generatorTargets"][0]["name"] == "api"
+
+
+def test_solution_update_rejects_unloadable_candidate_without_writing(workspace, monkeypatch):
+    broken = workspace.parent / "Broken"
+    broken.mkdir()
+    (broken / "Invalid.json").write_text("{}", encoding="utf-8")
+    original = workspace.read_bytes()
+    patch = {"modelPath": "Broken"}
+    rejected = run(workspace, "solution", "update", "--data", json.dumps(patch), code=2)
+    assert rejected["error"]["code"] == "validation_error"
+    assert workspace.read_bytes() == original
+
+    monkeypatch.setattr(config, "lazy", True)
+    monkeypatch.setattr(factory, "_model", None)
+    active = factory.create_model()
+    client = TestClient(create_app())
+    response = client.patch("/solution", json=patch)
+    assert response.status_code == 400, response.text
+    assert workspace.read_bytes() == original
+    assert factory.get_model() is active
+    assert client.get("/solution").json()["modelPath"] == "model"
 
 
 @pytest.mark.parametrize("entry_point", ["cli", "api"])
@@ -487,7 +664,7 @@ def test_api_create_solution_uses_initial_settings_and_backend_defaults(workspac
     ("settings", "message"),
     [
         ({"schemaVersion": "invalid"}, "managed by migrations"),
-        ({"modelPath": "../outside"}, "stay inside the solution directory"),
+        ({"modelPath": "Analytics.dm8s/Model"}, "Expected a directory"),
     ],
 )
 def test_api_create_solution_rejects_invalid_settings_without_writing(tmp_path, settings, message):

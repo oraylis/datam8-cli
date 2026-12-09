@@ -56,6 +56,14 @@ logger = logging.getLogger(__name__)
 capture_cli_errors: ContextVar[bool] = ContextVar("capture_cli_errors", default=False)
 
 
+def relative_path(path: Path, root: Path) -> Path:
+    try:
+        return path.relative_to(root, walk_up=True)
+    except ValueError:
+        # Windows paths on different drives have no relative spelling.
+        return path
+
+
 def create_error(err: Exception | str, /, status_code: int = 500, exit_code: int = 1) -> Exception:
     if config.mode == config.RunMode.API:
         import fastapi
@@ -132,23 +140,31 @@ def pascal_to_snake_case(text: str) -> str:
     return "".join(result)
 
 
-def cleanup_directory(path: Path, up_to: Path) -> None:
-    """
-    Walks through all sub- and parent-directories until a specific parent is reached and deletes
-    empty one
-    """
+def cleanup_directory(path: Path, up_to: Path, *, preserve: tuple[Path, ...] = ()) -> None:
+    """Remove empty directories below the boundary, leaving configured roots in place."""
+    path, up_to = path.resolve(), up_to.resolve()
+    protected = {up_to, *preserve}
+    if not path.is_relative_to(up_to):
+        return
 
-    # remove children
-    for dir_path, _, _ in path.walk(top_down=False):
-        if not any(dir_path.iterdir()):
-            delete_path(dir_path)
+    descendants = []
+    for directory, children, _ in path.walk():
+        children[:] = [
+            name
+            for name in children
+            if (child := directory / name) not in protected
+            and not child.is_symlink()
+            and not child.is_junction()
+        ]
+        descendants.append(directory)
+    for directory in reversed(descendants):
+        if directory not in protected and not any(directory.iterdir()):
+            directory.rmdir()
 
-    # remove empty parents
-    parent = path  # init
-    while (parent := parent.parent).is_relative_to(up_to):
-        if any(parent.iterdir()):
+    for parent in path.parents:
+        if parent in protected or not parent.is_relative_to(up_to) or any(parent.iterdir()):
             break
-        delete_path(parent)
+        parent.rmdir()
 
 
 def delete_path(path: Path, recursive: bool = False) -> None:

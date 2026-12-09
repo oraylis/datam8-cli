@@ -23,7 +23,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from datam8 import config, factory, model, solution
+from datam8 import config, factory, model, solution, utils
 from datam8.errors import Datam8ValidationError
 from datam8.operations import update_solution_file
 from datam8_model import base as b
@@ -67,15 +67,20 @@ async def update_solution(body: dict[str, Any]) -> JSONResponse:
     if changed or deleted:
         raise HTTPException(status_code=409, detail="Save or discard pending model changes first")
 
-    update_solution_file(config.solution_path, body)
-    factory._model = await factory.load_model(config.solution_path)
+    factory._model = await update_solution_file(config.solution_path, body, loaded_model=model_)
     factory._plugin_manager = None
     return JSONResponse(factory.get_model().solution_settings)
+
+
+class EmptyBaseCollection(BaseModel):
+    entity_type: str = Field(alias="entityType")
+    source_file: str = Field(alias="sourceFile")
 
 
 class DumpSolutionResponse(BaseModel):
     solution: s.Solution
     base_entities: list[model.EntityWrapperVariant]
+    empty_base_collections: list[EmptyBaseCollection]
     model_entities: list[model.EntityWrapperVariant]
     folder_entities: list[model.EntityWrapperVariant]
 
@@ -94,9 +99,28 @@ async def get_full_solution() -> JSONResponse:
             case _:
                 base_entities.append(wrapper)
 
+    empty_base_collections = []
+    base_root, _ = model.model_roots
+    if base_root.is_dir():
+        for source_file in base_root.rglob("*.json"):
+            collection = b.BaseEntities.from_json_file(source_file).root
+            data = collection.model_dump(mode="json", by_alias=True, exclude_none=True)
+            entity_type = data.get("type")
+            if not isinstance(entity_type, str):
+                continue
+            values = data.get(entity_type)
+            if isinstance(values, list) and not values:
+                empty_base_collections.append(
+                    EmptyBaseCollection(
+                        entityType=entity_type,
+                        sourceFile=utils.relative_path(source_file, model.solution_root).as_posix(),
+                    )
+                )
+
     response = DumpSolutionResponse(
         solution=model.solution,
         base_entities=base_entities,
+        empty_base_collections=empty_base_collections,
         model_entities=model_entities,
         folder_entities=folder_entities,
     )
