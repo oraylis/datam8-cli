@@ -320,6 +320,7 @@ editor. Runtime configuration changes and process failure may require a restart.
 
 - `solution`: parsed solution metadata.
 - `base_entities`: typed base entity wrappers (`entity` contains the typed entity).
+- `empty_base_collections`: valid empty base collections with `entityType` and `sourceFile`, so clients can retain empty files after reload.
 - `model_entities`: model entity wrappers; `locator` is a locator object.
 - `folder_entities`: folder entity wrappers from the loaded model.
 

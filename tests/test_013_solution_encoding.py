@@ -35,6 +35,11 @@ def mixed_solution(tmp_path, builtin_environment):
         {"type": "properties", "properties": [{"name": "Comment", "displayName": LEGACY}]},
         "cp1252",
     )
+    write(
+        tmp_path / settings["basePath"] / "DataSources.json",
+        {"type": "dataSources", "dataSources": []},
+        "utf-8",
+    )
     model = tmp_path / settings["modelPath"] / "Stage"
     write(
         model / ".properties.json",
@@ -114,6 +119,9 @@ def test_loading_mixed_solution_converts_only_legacy_json_once(mixed_solution, c
             for item in response.json()["model_entities"]
         }
         assert descriptions == {"Legacy": LEGACY, "Unicode": "für 東京"}
+        assert response.json()["empty_base_collections"] == [
+            {"entityType": "dataSources", "sourceFile": "Basis für Größe/DataSources.json"}
+        ]
 
     assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in after} == after
     assert "Converted Windows-1252 JSON" not in caplog.text
