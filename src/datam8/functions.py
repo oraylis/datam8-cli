@@ -35,7 +35,7 @@ from pydantic import BaseModel, SkipValidation
 from datam8 import logging
 from datam8.model import EntityWrapper, Locator
 from datam8.utils import relative_path
-from datam8.utils.file_safety import atomic_write
+from datam8.utils.file_safety import FileIdentity, atomic_write, file_identity
 from datam8_model import model as m
 
 if TYPE_CHECKING:
@@ -157,8 +157,12 @@ def update_function(
     model.update_function(wrapper, step_no_or_name, content)
 
 
-def source_paths(wrapper: EntityWrapper[m.ModelEntity]) -> Iterator[Path]:
+def source_paths(
+    wrapper: EntityWrapper[m.ModelEntity], *, exclude: m.ModelTransformation | None = None
+) -> Iterator[Path]:
     for transformation in wrapper.entity.transformations:
+        if transformation is exclude:
+            continue
         if transformation.kind == m.TransformationKind.FUNCTION and transformation.function:
             yield _build_source_file_path(wrapper, transformation)
 
@@ -219,6 +223,8 @@ def stage_entity_functions(
 ) -> None:
     """Rebase references on a prepared entity and stage copies of its local sources."""
     source_directory = wrapper.source_file.parent.resolve()
+    sources_by_target: dict[FileIdentity, FileIdentity] = {}
+    planned: list[tuple[m.ModelTransformation, Path, Path]] = []
     for transformation in wrapper.entity.transformations:
         if transformation.kind != m.TransformationKind.FUNCTION or not transformation.function:
             continue
@@ -228,6 +234,13 @@ def stage_entity_functions(
             destination = (destination_directory / source.relative_to(source_directory)).resolve()
         if source != destination:
             check_destination(destination)
+        # A local copy must not overwrite a shared reference that stays in place.
+        original = file_identity(source)
+        if sources_by_target.setdefault(file_identity(destination), original) != original:
+            raise FileExistsError(f"Several functions move to the same file: {destination}")
+        planned.append((transformation, source, destination))
+
+    for transformation, source, destination in planned:
         stage_function_move(
             wrapper,
             transformation,

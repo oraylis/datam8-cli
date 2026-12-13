@@ -65,7 +65,7 @@ def command_error(exc):
             if isinstance(exc, ValidationError)
             else None
         )
-        error = {
+        error: dict[str, Any] = {
             "code": "validation_error",
             "message": str(exc) if not details else "Invalid command data",
         }

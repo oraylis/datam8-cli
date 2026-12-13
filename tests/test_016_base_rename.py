@@ -342,6 +342,36 @@ def test_renaming_property_moves_its_values_and_updates_references(rename_soluti
     assert reloaded.modelEntities.get_all()[0].entity.properties[0].property == "Classification"
 
 
+@pytest.mark.parametrize("referenced_first", [True, False])
+def test_rename_property_updates_nested_references_in_either_order(
+    rename_solution, referenced_first
+):
+    base = rename_solution.parent / "Base"
+    (base / "Properties.json").write_text(
+        json.dumps({"type": "properties", "properties": [{"name": "Tier", "displayName": "Tier"}]}),
+        encoding="utf-8",
+    )
+    silver = {"property": "Tier", "name": "Silver"}
+    gold = {
+        "property": "Tier",
+        "name": "Gold",
+        "properties": [{"property": "Tier", "value": "Silver"}],
+    }
+    values = [silver, gold] if referenced_first else [gold, silver]
+    (base / "PropertyValues.json").write_text(
+        json.dumps({"type": "propertyValues", "propertyValues": values}), encoding="utf-8"
+    )
+    model = asyncio.run(factory.load_model(rename_solution))
+    model.rename_entity("properties/Tier", "Classification")
+    model.save()
+
+    reloaded = asyncio.run(factory.load_model(rename_solution))
+    reloaded.resolve()
+    renamed = reloaded.propertyValues["Classification/Gold"]
+    assert renamed.entity.properties[0].property == "Classification"
+    assert reloaded.propertyValues["Classification/Silver"].locator in renamed.properties
+
+
 def test_base_move_to_different_folder_still_changes_source(rename_solution):
     source = rename_solution.parent / "Base" / "Custom.json"
     source.write_text(

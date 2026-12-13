@@ -181,6 +181,13 @@ def delete_path(path: Path, recursive: bool = False) -> None:
     -------
     None
         Computed return value."""
+    # Check links before following them with exists(), is_file() or iterdir().
+    if path.is_symlink():
+        path.unlink()
+        return
+    if path.is_junction():
+        path.rmdir()
+        return
     if not path.exists():
         return
 

@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -111,6 +112,39 @@ def test_clean_output_rejects_protected_paths_before_loading_modules(tmp_path, m
             _generator_model(target), "test", [], generate_all=False, clean_output=True
         )
     assert original.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("link_type", ["symlink", "junction"])
+def test_clean_output_unlinks_nested_directories_without_following_them(
+    tmp_path, monkeypatch, link_type
+):
+    (tmp_path / "Generate").mkdir()
+    original = tmp_path / "Model/Customer.json"
+    original.parent.mkdir()
+    original.write_bytes(b"keep")
+    link = tmp_path / "Output/nested/link"
+    link.parent.mkdir(parents=True)
+    if link_type == "junction":
+        if sys.platform != "win32":
+            pytest.skip("Windows junctions require Windows")
+        import _winapi
+
+        _winapi.CreateJunction(str(original.parent), str(link))
+    else:
+        try:
+            link.symlink_to(original.parent, target_is_directory=True)
+            (link.parent / "broken").symlink_to(tmp_path / "missing", target_is_directory=True)
+        except OSError as err:
+            pytest.skip(f"Cannot create symlink: {err}")
+    target = GeneratorTarget(name="test", sourcePath=Path("Generate"), outputPath=Path("Output"))
+    monkeypatch.setattr(config, "solution_folder_path", tmp_path)
+    monkeypatch.setattr(generate, "payload_functions", {})
+    monkeypatch.setattr(generate.importer, "enable_target_modules", lambda _: None)
+    output = generate.generate_output(
+        _generator_model(target), "test", [], generate_all=False, clean_output=True
+    )
+    assert original.read_bytes() == b"keep"
+    assert list(output.iterdir()) == []
 
 
 @pytest.mark.parametrize("clean_output", [False, True])

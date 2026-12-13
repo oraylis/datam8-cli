@@ -49,7 +49,8 @@ The current `create_app().openapi()` exposes these domains (no `/api` prefix):
 - `POST /model/generate`: optional body `{ "target": "...", "cleanOutput": true,
   "payloads": [] }`; synchronous response `{ "target": "...", "outputPath": "...",
   "message": null }`. Uses the currently loaded solution. With `cleanOutput`,
-  existing output is replaced only after rendering succeeds.
+  the generator clears the output directory before rendering. It writes files
+  directly, so a failed run can leave partial output and does not restore old files.
 - `/functions/*` for function retrieval, creation, updates, deletion and moves.
 - `GET /plugins`, `POST /plugins/reload`, `GET /plugins/{plugin_id}` and its
   `/ui-schema`, `/data-type-mappings`, `/connection-properties` subpaths.
@@ -122,7 +123,9 @@ editor. Runtime configuration changes and process failure may require a restart.
   retains its existing default file placement. The entity body and response are
   unchanged; `sourceFile` is not an entity field.
 - Entity rename uses `POST /entities/rename`; model entities and folders use
-  `POST /entities/move`.
+  `POST /entities/move`. A move or rename that maps a model entity or folder
+  to its own metadata file returns `409` before changing the model. This includes
+  case-only renames on case-insensitive file systems.
 - Renaming a Base item preserves its existing source JSON file, including custom
   filenames and locations. Changing a Property Value's property also preserves
   that file: the final locator folder denotes its property, not a disk directory.
@@ -188,11 +191,12 @@ editor. Runtime configuration changes and process failure may require a restart.
   targets before marking any entities changed. A collision preserves pending edits.
 - Function move requests stage the new path for the next `/model/save`. A source
   still referenced after the save is kept. The destination must be under the
-  configured model or base directory. A move cannot replace a source
-  that another function still uses. Function source updates replace the file
-  atomically and leave pending model changes unsaved. Source updates return
-  `409` while a Function move affecting that source is pending. Commit the
-  move with `POST /model/save` before retrying the update.
+  configured model or base directory. Even with `force`, a move cannot replace a
+  source used by another transformation, including one on the same entity.
+  Function source updates replace the file atomically and leave pending model
+  changes unsaved. Updates return `409` when the path is the source or destination
+  of a pending move on any entity. Commit the move with `POST /model/save` before
+  retrying the update.
   A normal `POST /model/reload` also returns `409` while a move is pending.
   `POST /model/reload?force=true` discards it.
 - `POST /model/generate` reads the active in-memory model. With a pending Function
@@ -200,8 +204,10 @@ editor. Runtime configuration changes and process failure may require a restart.
   Payloads that open the new path on disk need the move saved first.
 - Clean generation rejects output paths that could replace the solution or its
   model, base, plugin, diagram, generator source or Git directories. Dedicated
-  internal and external output directories are supported. Each payload must write
-  within its output directory, including when clean generation is disabled.
+  internal and external output directories are supported. Cleanup removes nested
+  symbolic links and Windows junctions without deleting their targets. Payloads
+  control their own file paths and can write outside the output directory,
+  regardless of `cleanOutput`.
 - Existing direct or legacy source files cause a create conflict. The existing
   contents and transformation stay as they were.
 - Built-in plugin IDs use `builtin:*`, for example `builtin:SQLServer`.
