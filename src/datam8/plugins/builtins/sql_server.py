@@ -286,7 +286,7 @@ class SqlServer(Plugin):
 
         return TableMetadata(
             pl.DataFrame(result),
-            SourceObject(schema=schema, name=table, type="TABLE/VIEW"),
+            SourceObject.from_dict({"schema": schema, "name": table, "type": "TABLE/VIEW"}),
         )
 
     @classmethod

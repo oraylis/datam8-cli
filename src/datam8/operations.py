@@ -23,7 +23,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path, PureWindowsPath
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -67,22 +67,22 @@ class Operation(BaseModel):
     locator: str | None = None
     at: list[str | int | dict[str, Any]] | None = None
     data: Any = None
-    source_file: str | None = Field(default=None, alias="sourceFile")
-    new_locator: str | None = Field(default=None, alias="newLocator")
-    new_name: str | None = Field(default=None, alias="newName")
-    data_source: str | None = Field(default=None, alias="dataSource")
-    source_location: str | None = Field(default=None, alias="sourceLocation")
+    source_file: Annotated[str | None, Field(alias="sourceFile")] = None
+    new_locator: Annotated[str | None, Field(alias="newLocator")] = None
+    new_name: Annotated[str | None, Field(alias="newName")] = None
+    data_source: Annotated[str | None, Field(alias="dataSource")] = None
+    source_location: Annotated[str | None, Field(alias="sourceLocation")] = None
     mode: Literal["complete", "sources-only"] = "complete"
-    step_no: int | None = Field(default=None, alias="stepNo", ge=1)
+    step_no: Annotated[int | None, Field(alias="stepNo", ge=1)] = None
     name: str | None = None
-    source_code: str | None = Field(default=None, alias="sourceCode")
-    new_path: str | None = Field(default=None, alias="newPath")
+    source_code: Annotated[str | None, Field(alias="sourceCode")] = None
+    new_path: Annotated[str | None, Field(alias="newPath")] = None
     path: str | None = None
     value: str | None = None
     force: bool = False
     target: str | None = None
     payloads: list[str] = Field(default_factory=list)
-    clean_output: bool = Field(default=False, alias="cleanOutput")
+    clean_output: Annotated[bool, Field(alias="cleanOutput")] = False
     lazy: bool = False
 
     @model_validator(mode="after")
@@ -317,12 +317,12 @@ class ModelSession:
         wrappers = sorted(wrappers, key=lambda w: str(w.locator))
         items = []
         for wrapper in wrappers[offset : offset + limit if limit else None]:
-            row = {
+            row: dict[str, Any] = {
                 "locator": str(wrapper.locator),
                 "sourceFile": relative_file(wrapper.source_file, self.model.solution_root),
             }
             if hasattr(wrapper.entity, "id"):
-                row["id"] = wrapper.entity.id
+                row["id"] = getattr(wrapper.entity, "id")
             if fields:
                 data = wrapper.entity.model_dump(mode="json", by_alias=True, exclude_unset=True)
                 row.update({key: data[key] for key in fields.split(",") if key in data})
@@ -336,7 +336,7 @@ class ModelSession:
         locator: str | None = None,
         delete_source: Path | None = None,
         create_source: tuple[Path, bytes] | None = None,
-    ):
+    ) -> dict[str, Any]:
         wrappers = (
             self.model.get_entities(locator)
             if locator is not None
@@ -534,7 +534,7 @@ class ModelSession:
             }
         raise ValueError(f"Unknown source action: {action}")
 
-    def compare(self, locator, mode="complete"):
+    def compare(self, locator, mode: Literal["complete", "sources-only"] = "complete"):
         wrapper, diff = source.compare_entity_with_source(locator, model=self.model, mode=mode)
         return {
             "item": {

@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 from datam8 import errors, utils
@@ -41,7 +41,7 @@ class Locator(m.Locator):
     Should be used instead of its base class.
     """
 
-    def __init__(self, entityType: str, folders: Iterable[str], entityName: str | None = None):
+    def __init__(self, entityType: str, folders: Sequence[str], entityName: str | None = None):
         super().__init__(entityType=entityType, folders=folders, entityName=entityName)
 
     def __eq__(self, other: object) -> bool:

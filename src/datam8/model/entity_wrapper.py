@@ -118,17 +118,17 @@ def _update_properties(
     return has_changed
 
 
-def locator_in[T: b.BaseEntityType](
+def locator_in(
     iter: Iterable[Locator] | Locator,
-) -> Callable[[EntityWrapper[T]], bool]:
-    def inner(wrapper: EntityWrapper[T]) -> bool:
+) -> Callable[[EntityWrapper[Any]], bool]:
+    def inner(wrapper: EntityWrapper[Any]) -> bool:
         return wrapper.locator in iter
 
     return inner
 
 
-def id_equals[T: b.BaseEntityType](id: int) -> Callable[[EntityWrapper[T]], bool]:
-    def filter_on_id(wrapper: EntityWrapper[T]):
+def id_equals(id: int) -> Callable[[EntityWrapper[Any]], bool]:
+    def filter_on_id(wrapper: EntityWrapper[Any]):
         assert hasattr(wrapper.entity, "id"), (
             f"EntityType '{wrapper.locator.entityType}' does not provide an id"
         )
@@ -137,8 +137,8 @@ def id_equals[T: b.BaseEntityType](id: int) -> Callable[[EntityWrapper[T]], bool
     return filter_on_id
 
 
-def name_equals[T: b.BaseEntityType](name: str) -> Callable[[EntityWrapper[T]], bool]:
-    def filter_on_name(wrapper: EntityWrapper[T]) -> bool:
+def name_equals(name: str) -> Callable[[EntityWrapper[Any]], bool]:
+    def filter_on_name(wrapper: EntityWrapper[Any]) -> bool:
         return wrapper.entity.name == name
 
     return filter_on_name

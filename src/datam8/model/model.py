@@ -271,7 +271,9 @@ class Model:
             wrapper.resolved = True
             return wrapper
 
-        property_references: list[p.PropertyReference] = list(wrapper.entity.properties or [])
+        property_references: list[p.PropertyReference] = list(
+            getattr(wrapper.entity, "properties") or []
+        )
         property_references += [
             pr
             for pr in self.get_inherited_property_references(wrapper)
@@ -323,7 +325,7 @@ class Model:
 
         # in case the entity is a model also get the zones properties
         if wrapper.locator.entityType == b.EntityType.MODEL_ENTITIES.value:
-            zone = self.get_zone_for_entity(wrapper)  # ty: ignore[invalid-argument-type]
+            zone = self.get_zone_for_entity(cast(EntityWrapper[m.ModelEntity], wrapper))
             if not zone.resolved:
                 self.resolve_wrapper(zone)
 
@@ -534,7 +536,7 @@ class Model:
                 new_entity = rest
 
         try:
-            new_wrapper = EntityWrapper(
+            new_wrapper: EntityWrapper[b.BaseEntityType] = EntityWrapper(
                 locator=_locator,
                 source_file=source_file_path,
                 entity=new_entity,
@@ -550,7 +552,7 @@ class Model:
             _type=_type, file_path=source_file_path, locators=[new_wrapper.locator]
         )
 
-        return new_wrapper
+        return cast(EntityWrapper[T], new_wrapper)
 
     def _existing_base_target(self, _type: b.EntityType, source_file: str | Path) -> Path:
         """Validate explicit collection placement before mutating model state."""
