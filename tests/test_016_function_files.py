@@ -521,6 +521,22 @@ def test_force_entity_move_cannot_replace_its_own_shared_function(function_solut
     assert target.read_bytes() == b"# shared"
 
 
+def test_force_move_cannot_replace_an_alias_of_a_referenced_file(function_solution):
+    client, _, source = function_solution("a.py", second_source="b.py")
+    target = source.with_name("b.py")
+    alias = source.with_name("B.py")
+    target.write_bytes(b"# other")
+    if not alias.exists():
+        alias.hardlink_to(target)
+    assert alias.samefile(target)
+    assert client.post("/model/reload").status_code == 200
+    response = client.post("/functions/1/1/move", json={"newPath": alias.name, "force": True})
+    assert response.status_code == 409, response.text
+    assert factory.get_model().get_unsaved_entities() == ([], [])
+    assert target.read_bytes() == b"# other"
+    assert source.is_file()
+
+
 def test_function_create_cannot_overwrite_a_staged_move(function_solution):
     client, _, source = function_solution("clean.py")
     target = source.with_name("pending.py")
@@ -919,6 +935,24 @@ def test_api_update_rejects_pending_move_of_shared_source(function_solution, ope
     assert client.post("/functions/2/1", json={"sourceCode": "# shared"}).status_code == 204
     assert source.read_bytes() == b"# shared"
     assert target.read_bytes() == b"# new"
+
+
+def test_update_rejects_an_alias_of_a_pending_source(function_solution):
+    client, _, source = function_solution(
+        "clean.py", second_source="other.py", neighbour_source="CLEAN.py"
+    )
+    alias = source.with_name("CLEAN.py")
+    if not alias.exists():
+        alias.hardlink_to(source)
+    assert client.post("/model/reload").status_code == 200
+    assert client.post("/functions/1/1/move", json={"newPath": "new.py"}).status_code == 204
+    response = client.post("/functions/2/1", json={"sourceCode": "# overwrite"})
+    assert response.status_code == 409, response.text
+    assert source.read_bytes().startswith(b"def transform")
+    assert alias.samefile(source)
+    assert client.post("/model/save").status_code == 204
+    assert source.with_name("new.py").read_bytes() == alias.read_bytes()
+    assert alias.samefile(source)
 
 
 @pytest.mark.parametrize("collision", ["locator", "metadata", "function", "staged_function"])

@@ -63,6 +63,16 @@ def atomic_write(path: Path, data: bytes, *, mode: int | None = None) -> None:
 
 
 type Fingerprint = tuple[Path, str] | None
+type FileIdentity = Path | tuple[int, int]
+
+
+def file_identity(path: Path) -> FileIdentity:
+    """Compare existing files like samefile(), and planned files by resolved path."""
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return path
+    return (info.st_dev, info.st_ino) if info.st_ino else path
 
 
 def fingerprint(path: Path, data: bytes | None = None) -> Fingerprint:
