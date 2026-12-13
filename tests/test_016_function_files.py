@@ -71,10 +71,16 @@ def function_solution(tmp_path, monkeypatch):
         missing=False,
         neighbour_source=None,
         folder="Core",
+        second_source=None,
     ):
         transformations = [
             {"stepNo": 1, "kind": "function", "name": "Clean", "function": {"source": source}},
-            {"stepNo": 2, "kind": "function", "name": "Again", "function": {"source": source}},
+            {
+                "stepNo": 2,
+                "kind": "function",
+                "name": "Again",
+                "function": {"source": second_source or source},
+            },
             {"stepNo": 3, "kind": "builtin", "name": "Builtin"},
         ]
         write(f"Model/{folder}/Customer.json", {**entity, "transformations": transformations})
@@ -111,6 +117,66 @@ LAYOUTS = [
     ("clean.py", "Customer/clean.py"),
     ("scripts/clean.py", "scripts/clean.py"),
 ]
+
+
+def test_case_only_rename_preserves_entity_after_reload(function_solution):
+    client, _, source = function_solution("clean.py")
+    original = source.with_name("Customer.json")
+    target = source.with_name("customer.json")
+    same_file = target.exists() and target.samefile(original)
+    before = original.read_bytes()
+    response = client.post(
+        "/entities/rename", json={"from": "modelEntities/Core/Customer", "to": "customer"}
+    )
+    if same_file:
+        assert response.status_code == 409, response.text
+        assert factory.get_model().get_unsaved_entities() == ([], [])
+        assert original.read_bytes() == before
+    else:
+        assert response.status_code == 200, response.text
+    assert client.post("/model/save").status_code == 204
+    assert client.post("/model/reload").status_code == 200
+    wrapper = factory.get_model().modelEntities.get_by_id(1)
+    assert wrapper.entity.name == ("Customer" if same_file else "customer")
+    assert wrapper.source_file.is_file()
+    assert client.get("/functions/1/1").status_code == 200
+
+
+def test_move_rejects_same_metadata_path_before_staging(function_solution, monkeypatch):
+    client, _, source = function_solution("clean.py")
+    original = source.with_name("Customer.json")
+    target = source.with_name("customer.json")
+    model = factory.get_model()
+    model.modelEntities["Core/Customer"].update(displayName="Pending")
+    pending = model.get_unsaved_entities()
+    resolve = Path.resolve
+
+    def resolve_case_insensitive(path, *args, **kwargs):
+        return resolve(original if path == target else path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_case_insensitive)
+    response = client.post(
+        "/entities/move-single",
+        json={"from": "modelEntities/Core/Customer", "to": "modelEntities/Core/customer"},
+    )
+    assert response.status_code == 409, response.text
+    assert model.get_unsaved_entities() == pending
+    assert not model.has_locator("modelEntities/Core/customer")
+    assert client.post("/model/save").status_code == 204
+    assert json.loads(original.read_bytes())["displayName"] == "Pending"
+
+
+def test_entity_file_ref_never_deletes_a_file_with_a_pending_replacement(function_solution):
+    function_solution("clean.py")
+    model = factory.get_model()
+    wrapper = model.modelEntities["Core/Customer"]
+    before = wrapper.source_file.read_bytes()
+    ref = model._model_files[wrapper.source_file]
+    with pytest.raises(Datam8Error) as error:
+        ref.update(wrappers=[wrapper.model_copy(deep=True)], deleted=[wrapper])
+    assert error.value.code == "conflict"
+    assert wrapper.source_file.read_bytes() == before
+    assert ref.locators == [wrapper.locator]
 
 
 @pytest.mark.parametrize(
@@ -410,6 +476,51 @@ class InterruptedFunctionSave(BaseException):
     pass
 
 
+@pytest.mark.parametrize("same_entity", [True, False])
+def test_force_move_rejects_referenced_destination_before_staging(function_solution, same_entity):
+    client, _, source = function_solution(
+        "a.py",
+        second_source="./b.py" if same_entity else None,
+        neighbour_source=None if same_entity else "../Core/b.py",
+    )
+    target = source.with_name("b.py")
+    target.write_bytes(b"# other code")
+    assert client.post("/model/reload").status_code == 200
+    model = factory.get_model()
+    wrapper = model.modelEntities["Core/Customer"]
+    original = {p: p.read_bytes() for p in (source, target, wrapper.source_file)}
+    response = client.post("/functions/1/1/move", json={"newPath": target.name, "force": True})
+    assert response.status_code == 409, response.text
+    assert model.get_unsaved_entities() == ([], [])
+    assert not wrapper._function_moves
+    assert wrapper.entity.transformations[0].function.source == source.name
+    assert client.post("/model/save").status_code == 204
+    assert all(p.read_bytes() == data for p, data in original.items())
+
+
+@pytest.mark.parametrize("local_first", [True, False])
+def test_force_entity_move_cannot_replace_its_own_shared_function(function_solution, local_first):
+    local, shared = "clean.py", "../After/clean.py"
+    _, root, _ = function_solution(
+        local if local_first else shared,
+        second_source=shared if local_first else local,
+        folder="Core/Before",
+    )
+    source = root / "Model/Core/Before/clean.py"
+    target = root / "Model/Core/After/clean.py"
+    target.parent.mkdir(exist_ok=True)
+    source.write_bytes(b"# local")
+    target.write_bytes(b"# shared")
+    model = asyncio.run(factory.load_model(config.solution_path))
+    with pytest.raises(FileExistsError):
+        model.move_entities(
+            "modelEntities/Core/Before/Customer", "modelEntities/Core/After/Customer", force=True
+        )
+    assert model.get_unsaved_entities() == ([], [])
+    assert source.read_bytes() == b"# local"
+    assert target.read_bytes() == b"# shared"
+
+
 def test_function_create_cannot_overwrite_a_staged_move(function_solution):
     client, _, source = function_solution("clean.py")
     target = source.with_name("pending.py")
@@ -620,6 +731,53 @@ def test_selective_entity_delete_keeps_persisted_shared_reference(
         assert not source.exists()
 
 
+def test_newly_cloned_entity_can_update_its_existing_function(function_solution):
+    client, _, original = function_solution("clean.py")
+    target = original.parent / "Copy/clean.py"
+    target.parent.mkdir()
+    target.write_bytes(b"# copy")
+    response = client.put(
+        "/entities/clone",
+        json={
+            "locator": "modelEntities/Core/Customer",
+            "newLocator": "modelEntities/Core/Copy/Customer",
+        },
+    )
+    assert response.status_code == 200, response.text
+    clone = factory.get_model().modelEntities["Core/Copy/Customer"]
+    assert client.post("/model/save").status_code == 204
+    response = client.post(f"/functions/{clone.entity.id}/1", json={"sourceCode": "# edited"})
+    assert response.status_code == 204, response.text
+    assert target.read_bytes() == b"# edited"
+    assert original.read_bytes().startswith(b"def transform")
+
+
+@pytest.mark.parametrize("external_edit", [False, True])
+def test_newly_referenced_source_is_tracked_from_patch(function_solution, external_edit):
+    client, _, original = function_solution("clean.py")
+    target = original.with_name("existing.py")
+    target.write_bytes(b"# existing")
+    steps = [
+        {"stepNo": 1, "name": "Clean", "kind": "function", "function": {"source": target.name}}
+    ]
+    response = client.patch(
+        "/entities/modelEntities/Core/Customer", json={"transformations": steps}
+    )
+    assert response.status_code == 200, response.text
+    if external_edit:
+        target.write_bytes(b"# external")
+        assert client.post("/model/save").status_code == 204
+    response = client.post("/functions/1/1", json={"sourceCode": "# edit"})
+    if external_edit:
+        assert response.status_code == 409, response.text
+        assert response.json()["details"]["files"] == [str(target)]
+        assert target.read_bytes() == b"# external"
+    else:
+        assert response.status_code == 204, response.text
+        assert target.read_bytes() == b"# edit"
+    assert original.read_bytes().startswith(b"def transform")
+
+
 def test_independent_models_can_save_disjoint_files_and_reload_after_conflict(function_solution):
     function_solution("clean.py", shared=True)
     first = factory.get_model()
@@ -747,9 +905,10 @@ def test_api_update_rejects_pending_move_of_shared_source(function_solution, ope
         )
     assert response.is_success, response.text
     pending = factory.get_model().get_unsaved_entities()
-    denied = client.post("/functions/1/1", json={"sourceCode": "# new"})
-    assert denied.status_code == 409, denied.text
-    assert denied.json()["code"] == "conflict"
+    for entity_id in (1, 2):
+        denied = client.post(f"/functions/{entity_id}/1", json={"sourceCode": "# new"})
+        assert denied.status_code == 409, denied.text
+        assert denied.json()["code"] == "conflict"
     assert source.read_bytes() == initial
     assert not target.exists()
     assert factory.get_model().get_unsaved_entities() == pending
@@ -757,6 +916,9 @@ def test_api_update_rejects_pending_move_of_shared_source(function_solution, ope
     assert client.post("/functions/1/1", json={"sourceCode": "# new"}).status_code == 204
     assert target.read_bytes() == b"# new"
     assert source.read_bytes() == initial
+    assert client.post("/functions/2/1", json={"sourceCode": "# shared"}).status_code == 204
+    assert source.read_bytes() == b"# shared"
+    assert target.read_bytes() == b"# new"
 
 
 @pytest.mark.parametrize("collision", ["locator", "metadata", "function", "staged_function"])

@@ -145,6 +145,32 @@ def test_nested_updates_batch_failure_and_reload(workspace):
     assert run(workspace, "show", locator)["item"]["data"]["name"] == "Customer"
 
 
+def test_apply_can_update_a_newly_referenced_function(workspace):
+    locator = "modelEntities/Raw/Customer"
+    entity = entity_data()
+    entity["transformations"] = [
+        {"stepNo": 1, "kind": "function", "name": "Clean", "function": {"source": "a.py"}}
+    ]
+    run(workspace, "create", locator, "--data", json.dumps(entity))
+    directory = workspace.parent / "model/Raw"
+    (directory / "a.py").write_bytes(b"# original")
+    (directory / "b.py").write_bytes(b"# existing")
+    operations = [
+        {
+            "op": "update",
+            "locator": locator,
+            "at": ["transformations", 0, "function", "source"],
+            "data": "b.py",
+        },
+        {"op": "functions.update", "locator": locator, "stepNo": 1, "sourceCode": "# changed"},
+    ]
+    run(workspace, "apply", "--file", "-", stdin=json.dumps({"operations": operations}))
+    assert (directory / "a.py").read_bytes() == b"# original"
+    assert (directory / "b.py").read_bytes() == b"# changed"
+    shown = run(workspace, "functions", "show", locator, "--step-no", "1")
+    assert shown["item"]["sourceCode"] == "# changed"
+
+
 def test_function_lifecycle_and_folder_move(workspace):
     locator = "modelEntities/Raw/Customer"
     created = run(workspace, "create", locator, "--data", json.dumps(entity_data()))

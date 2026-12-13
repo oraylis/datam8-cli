@@ -221,9 +221,15 @@ class Model:
             self._model_files[_wrapper.source_file].locators.append(_wrapper.locator)
 
         for wrapper in self.modelEntities.values():
-            for path in functions.source_paths(wrapper):
-                if path not in self._fingerprints:
-                    self._fingerprints[path] = fingerprint(path)
+            self.track_function_references(wrapper)
+
+    def track_function_references(self, wrapper: EntityWrapper[Any]) -> None:
+        """Snapshot new sources without accepting external edits to known files."""
+        if not isinstance(wrapper.entity, m.ModelEntity):
+            return
+        for path in functions.source_paths(wrapper):
+            if path not in self._fingerprints and path not in wrapper._function_moves:
+                self._fingerprints[path] = fingerprint(path)
 
     def update_file_reference(
         self, *, _type: b.EntityType, file_path: Path, locators: list[Locator] | None = None
@@ -538,6 +544,7 @@ class Model:
         except ValidationError as err:
             raise utils.create_error(err)
 
+        self.track_function_references(new_wrapper)
         self[_type.value].add(_locator, new_wrapper)
         self.update_file_reference(
             _type=_type, file_path=source_file_path, locators=[new_wrapper.locator]
@@ -807,12 +814,20 @@ class Model:
             destinations.add(moved.locator)
             if isinstance(moved.entity, (m.ModelEntity, f.Folder)):
                 path = moved.source_file.resolve()
+                if path == original.source_file.resolve() or (
+                    path.exists()
+                    and original.source_file.exists()
+                    and path.samefile(original.source_file)
+                ):
+                    raise errors.Datam8Error(
+                        code="conflict",
+                        message=f"Source and destination refer to the same metadata file: {path}",
+                    )
                 if (
                     path in metadata_targets
                     or any(parent.is_file() for parent in path.parents)
                     or (
-                        path != original.source_file.resolve()
-                        and path.exists()
+                        path.exists()
                         and (
                             not force
                             or self._fingerprints.get(moved.source_file.absolute()) is None
@@ -847,8 +862,14 @@ class Model:
             self[source.entityType][target] = cast(EntityWrapper[b.BaseEntityType], moved)
             original._deleted = True
             self.update_file_reference(_type=_type, file_path=moved.source_file, locators=[target])
+            if original.source_file == moved.source_file:
+                self._model_files[moved.source_file].renamed_locators[source] = target
+            logger.info("Moved %s to %s", source, target)
 
-            if _type in (
+        # Rewrite references only after all deep copies have replaced their originals.
+        for original, moved in moves:
+            source, target = original.locator, moved.locator
+            if b.EntityType(source.entityType) in (
                 b.EntityType.PROPERTIES,
                 b.EntityType.PROPERTY_VALUES,
                 b.EntityType.ATTRIBUTE_TYPES,
@@ -860,10 +881,6 @@ class Model:
                 for wrapper in self.get_entity_iterator():
                     if not wrapper.is_deleted and wrapper.update_references(source, target):
                         self._reference_moves.add(wrapper.locator)
-
-            if original.source_file == moved.source_file:
-                self._model_files[moved.source_file].renamed_locators[source] = target
-            logger.info("Moved %s to %s", source, target)
 
     def rename_entity(self, locator: LocatorOrString, /, new_name: str) -> EntityWrapperVariant:
         source_locator = _ensure_locator(locator)
@@ -1035,6 +1052,15 @@ class Model:
     ) -> None:
         if source != destination:
             self.require_managed_function_path(destination)
+            if any(
+                destination in functions.source_paths(owner, exclude=transformation)
+                for owner in self.modelEntities.values()
+                if not owner.is_deleted
+            ):
+                raise errors.Datam8Error(
+                    code="conflict",
+                    message=f"Another transformation still uses the destination: {destination}",
+                )
         functions.stage_function_move(
             wrapper, transformation, source, destination, directory=directory, force=force
         )
@@ -1056,13 +1082,17 @@ class Model:
         with solution_lock(descriptor):
             require_recovered_save(descriptor)
             transformation = functions.find_transformation(wrapper, selector)
-            source = functions._build_source_file_path(wrapper, transformation)
-            if source in wrapper._function_moves:
+            path = functions._build_source_file_path(wrapper, transformation)
+            if any(
+                path in (target, source)
+                for owner in self.modelEntities.values()
+                if not owner.is_deleted and owner._function_moves
+                for target, source in functions.pending_moves(owner)
+            ):
                 raise errors.Datam8Error(
                     code="conflict",
                     message="Save the pending function move before updating its source code.",
                 )
-            path = source
             if any(
                 w.is_deleted and w.entity.id == wrapper.entity.id
                 for w in self.modelEntities.values()
@@ -1230,6 +1260,8 @@ class Model:
             )
             created = create_source[0] if create_source is not None else None
             self.check_files([*moves, *moves.values(), *deleted_functions], absent=created)
+            for wrapper in changed_wrappers:
+                self.track_function_references(wrapper)
             paths = [
                 *file_to_wrappers,
                 *moves,
@@ -1451,6 +1483,11 @@ class EntityFileRef:
 
         match self._type:
             case b.EntityType.MODEL_ENTITIES:
+                if wrappers and deleted:
+                    raise errors.Datam8Error(
+                        code="conflict",
+                        message=f"Cannot update and delete the same model file: {self.file_path}",
+                    )
                 if len(wrappers) > 1 or len(deleted) > 1:
                     raise utils.create_error(
                         "Only one wrapper to update allowed when updating single model file"
