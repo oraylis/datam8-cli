@@ -91,7 +91,7 @@ async def parse_full_solution_async(solution_path: pathlib.Path, /) -> Model:
             executor=executor,
             fingerprints=fingerprints,
         )
-        base_entities = worker_base.result()
+        base_entities, empty_collections = worker_base.result()
         model_entities = worker_model.result()
 
     model = Model(
@@ -100,6 +100,7 @@ async def parse_full_solution_async(solution_path: pathlib.Path, /) -> Model:
         modelEntities=model_entities,  # type: ignore[ty:invalid-argument-type]
         **base_entities,
     )
+    model.empty_base_collections = empty_collections
     model._fingerprints = fingerprints
     model.bind_descriptor(solution_path, content=content)
 
@@ -231,7 +232,8 @@ def __parse_base_entities(
     *,
     executor: futures.ThreadPoolExecutor | None = None,
     fingerprints: dict[pathlib.Path, Fingerprint],
-) -> dict[str, EntityRepository[Any]]:
+) -> tuple[dict[str, EntityRepository[Any]], dict[pathlib.Path, b.EntityType]]:
+    empty_collections: dict[pathlib.Path, b.EntityType] = {}
     logger.debug(f"Scanning {base_path} for base entities")
     logger.debug(f"Scanning {model_path} for folder entities")
 
@@ -259,6 +261,8 @@ def __parse_base_entities(
             continue
 
         entity_type, entity_list = base_entity_list_or_err
+        if not entity_list and rel_path.is_relative_to(base_path):
+            empty_collections[rel_path] = entity_type
 
         for entity in entity_list:
             locator_path = pathlib.Path(entity.name)
@@ -305,7 +309,7 @@ def __parse_base_entities(
     for _t, _entity in unpacked_entities.items():
         logger.info(f"Parsed {_t} entities: {len(_entity)}")
 
-    return unpacked_entities
+    return unpacked_entities, empty_collections
 
 
 def __parse_base_entity_file(

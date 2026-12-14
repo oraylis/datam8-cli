@@ -149,7 +149,9 @@ All commands below support `--solution` and `--json`:
   --source RELATIVE_PATH --file CODE_FILE` creates the transformation and source
   without overwriting existing files. `--code TEXT` is an alternative to `--file`.
   Update uses the same code input and a step/name selector. Move takes a relative
-  destination. Delete removes the transformation and only its unshared local file.
+  `.py` destination inside Model or Base, including shared directories. Create and
+  move reject destinations that would redirect an existing legacy reference.
+  Delete removes the transformation and only its unshared local file.
   Generic metadata editing does not imply function file creation/deletion.
 - `solution update --data JSON` (or `--file FILE`, with `-` for stdin) applies a partial
   solution settings update and writes the `.dm8s` file. Paths are read and written in

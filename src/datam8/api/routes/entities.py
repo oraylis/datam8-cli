@@ -52,8 +52,8 @@ async def patch_entity(
 ) -> SingleItemResponse[model.EntityWrapperVariant]:
     active_model = factory.get_model()
     wrapper = active_model.get_entity_by_locator(locator)
-    wrapper.update(
-        **patch,
+    wrapper.apply_patch(
+        patch,
         replace_extra_fields=replace_extra_fields,
         delete_extra_fields=delete_extra_fields or [],
     )

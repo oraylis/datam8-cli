@@ -588,3 +588,54 @@ def test_model_save_restores_files_after_partial_rename(rename_solution, monkeyp
     model.save()
     assert json.loads(source.read_bytes())["propertyValues"][0]["name"] == "Renamed"
     assert json.loads(reference.read_bytes())["properties"][0]["value"] == "Renamed"
+
+
+def test_full_solution_uses_loaded_empty_collections(rename_solution, monkeypatch):
+    path = rename_solution.parent / "Base/Custom.json"
+    empty = {"type": "properties", "properties": []}
+    path.write_text(json.dumps(empty), encoding="utf-8")
+    monkeypatch.setattr(factory, "_model", asyncio.run(factory.load_model(rename_solution)))
+    client = TestClient(create_app())
+    expected = [{"entityType": "properties", "sourceFile": "Base/Custom.json"}]
+
+    def collections():
+        response = client.get("/solution/full")
+        assert response.status_code == 200, response.text
+        return response.json()["empty_base_collections"]
+
+    assert collections() == expected
+    model = factory.get_model()
+    model.add_entity("properties/Mode", {"displayName": "Mode"}, source_file="Base/Custom.json")
+    assert collections() == []
+    model.save()
+    assert collections() == []
+    saved = path.read_bytes()
+    path.write_text(json.dumps(empty), encoding="utf-8")
+    assert collections() == []
+    path.write_text("{", encoding="utf-8")
+    assert collections() == []
+    path.write_bytes(saved)
+    model.delete_entities("properties/Mode")
+    model.save()
+    assert collections() == expected
+    assert client.post("/model/reload").status_code == 200
+    assert collections() == expected
+    path.write_bytes(saved)
+    assert collections() == expected
+    assert client.post("/model/reload").status_code == 200
+    assert collections() == []
+
+
+def test_property_value_patch_preserves_option_names(rename_solution, monkeypatch):
+    path = rename_solution.parent / "Base/PropertyValues.json"
+    row = {"property": "mode", "name": "Default", "owner": "keep"}
+    path.write_text(
+        json.dumps({"type": "propertyValues", "propertyValues": [row]}), encoding="utf-8"
+    )
+    monkeypatch.setattr(factory, "_model", asyncio.run(factory.load_model(rename_solution)))
+    client = TestClient(create_app())
+    patch = {"delete_extra_fields": ["owner"], "replace_extra_fields": "custom"}
+    response = client.patch("/entities/propertyValues/mode/Default", json=patch)
+    assert response.status_code == 200, response.text
+    assert client.post("/model/save").status_code == 204
+    assert json.loads(path.read_bytes())["propertyValues"] == [{**row, **patch}]

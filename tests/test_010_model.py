@@ -95,15 +95,31 @@ def test_full_property_value_update_removes_omitted_extra_fields():
     )
     assert wrapper.entity.attr_1 == "fixture"
 
-    wrapper.update(
+    wrapper.apply_patch(
+        {
+            "name": "Silver",
+            "property": "Tier",
+            "displayName": "Updated",
+            "default": False,
+            "properties": [],
+        },
         replace_extra_fields=True,
-        name="Silver",
-        property="Tier",
-        displayName="Updated",
-        default=False,
-        properties=[],
     )
     assert "attr_1" not in (wrapper.entity.__pydantic_extra__ or {})
+
+
+def test_update_treats_option_names_as_property_value_data():
+    wrapper = EntityWrapper(
+        locator=Locator("propertyValues", ["Tier"], "Silver"),
+        source_file=Path("PropertyValues.json"),
+        entity=PropertyValue(name="Silver", property="Tier", owner="keep"),
+    )
+    wrapper.update(delete_extra_fields=["owner"], replace_extra_fields="custom")
+    assert wrapper.entity.__pydantic_extra__ == {
+        "owner": "keep",
+        "delete_extra_fields": ["owner"],
+        "replace_extra_fields": "custom",
+    }
 
 
 @pytest_cases.parametrize_with_cases("input", cases=CasesEntityLookup, glob="*_dict_valid")

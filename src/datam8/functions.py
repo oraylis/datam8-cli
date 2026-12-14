@@ -28,11 +28,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from pydantic import BaseModel, SkipValidation
 
-from datam8 import logging
+from datam8 import errors, logging
 from datam8.model import EntityWrapper, Locator
 from datam8.utils import relative_path
 from datam8.utils.file_safety import FileIdentity, atomic_write, file_identity
@@ -45,19 +45,67 @@ __all__ = ["get_functions", "get_function", "update_function", "Function"]
 logger = logging.getLogger(__name__)
 
 
+class SourceReference(NamedTuple):
+    """Unresolved reference. Links and legacy fallbacks can change between saves."""
+
+    file: Path
+    name: str
+    source: str
+
+    def identity(self, targets: set[Path]) -> FileIdentity:
+        # stat follows links and identifies hard links too. Only missing files
+        # and filesystems without inode IDs need full path/fallback resolution.
+        identity = file_identity(self.file.parent / self.source)
+        if isinstance(identity, tuple):
+            return identity
+        return file_identity(self.resolve(targets=targets))
+
+    def resolve(
+        self,
+        *,
+        pending: dict[Path, Path] | None = None,
+        targets: set[Path] | None = None,
+    ) -> Path:
+        directory = self.file.parent
+        path = (directory / self.source).resolve()
+        if (pending and path in pending) or Path(self.source).name != self.source or path.exists():
+            return path
+
+        directory = directory.resolve()
+        shadow = path if targets and path in targets else None
+        for name in dict.fromkeys((self.name, self.file.stem)):
+            fallback = (directory / name / self.source).resolve()
+            if not fallback.is_relative_to(directory):
+                continue
+            if fallback.is_file():
+                if shadow is not None:
+                    raise errors.Datam8Error(
+                        code="conflict",
+                        message=f"Creating {shadow} would redirect a legacy function in {self.file}.",
+                        details={"files": [str(shadow), str(fallback)]},
+                    )
+                return fallback
+            if targets and fallback in targets:
+                shadow = fallback
+        return path
+
+
+def references(
+    file: Path, entity: m.ModelEntity, *, exclude: m.ModelTransformation | None = None
+) -> tuple[SourceReference, ...]:
+    return tuple(
+        SourceReference(file, entity.name, step.function.source)
+        for step in entity.transformations
+        if step is not exclude and step.kind == m.TransformationKind.FUNCTION and step.function
+    )
+
+
 def _build_source_file_path(
     wrapper: EntityWrapper[m.ModelEntity], transformation: m.ModelTransformation
 ) -> Path:
     assert transformation.function is not None
-    source = transformation.function.source
-    directory = wrapper.source_file.parent.resolve()
-    path = (directory / source).resolve()
-    if path not in wrapper._function_moves and not path.exists() and Path(source).name == source:
-        for name in (wrapper.entity.name, wrapper.source_file.stem):
-            fallback = (directory / name / source).resolve()
-            if fallback.is_file() and fallback.is_relative_to(directory):
-                return fallback
-    return path
+    ref = SourceReference(wrapper.source_file, wrapper.entity.name, transformation.function.source)
+    return ref.resolve(pending=wrapper._function_moves)
 
 
 def get_functions(wrapper: EntityWrapper[m.ModelEntity], /) -> list[Function]:
@@ -158,22 +206,13 @@ def update_function(
 
 
 def source_paths(
-    wrapper: EntityWrapper[m.ModelEntity], *, exclude: m.ModelTransformation | None = None
+    wrapper: EntityWrapper[m.ModelEntity],
+    *,
+    exclude: m.ModelTransformation | None = None,
+    targets: set[Path] | None = None,
 ) -> Iterator[Path]:
-    for transformation in wrapper.entity.transformations:
-        if transformation is exclude:
-            continue
-        if transformation.kind == m.TransformationKind.FUNCTION and transformation.function:
-            yield _build_source_file_path(wrapper, transformation)
-
-
-def persisted_source_paths(file: Path) -> Iterator[Path]:
-    wrapper = EntityWrapper[m.ModelEntity](
-        entity=m.ModelEntity.from_json_file(file),
-        locator=Locator.from_path("modelEntities"),
-        source_file=file,
-    )
-    return source_paths(wrapper)
+    for ref in references(wrapper.source_file, wrapper.entity, exclude=exclude):
+        yield ref.resolve(pending=wrapper._function_moves, targets=targets)
 
 
 def pending_moves(wrapper: EntityWrapper[m.ModelEntity]) -> Iterator[tuple[Path, Path]]:
@@ -188,7 +227,10 @@ def move_destination(
     candidate = transformation.model_copy(deep=True)
     assert candidate.function is not None
     candidate.function.source = path
-    return _build_source_file_path(wrapper, candidate)
+    destination = _build_source_file_path(wrapper, candidate)
+    if Path(path).suffix.lower() != ".py" or destination.suffix.lower() != ".py":
+        raise errors.Datam8ValidationError(message="Function move destinations must end in .py.")
+    return destination
 
 
 def stage_function_move(

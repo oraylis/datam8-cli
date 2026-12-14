@@ -460,28 +460,32 @@ class EntityWrapper[T: b.BaseEntityType](BaseModel):
 
         return False
 
-    def update(
+    def update(self, /, **kwargs: Any) -> None:
+        self.apply_patch(kwargs)
+
+    def apply_patch(
         self,
+        fields: dict[str, Any],
+        /,
         *,
         replace_extra_fields: bool = False,
         delete_extra_fields: Sequence[str] = (),
-        **kwargs: Any,
     ) -> None:
-        if isinstance(self.entity, (m.ModelEntity, f.Folder)) and "id" in kwargs:
-            validate_entity_id(kwargs["id"], locator=str(self.locator))
-            if kwargs["id"] != self.entity.id:
+        if isinstance(self.entity, (m.ModelEntity, f.Folder)) and "id" in fields:
+            validate_entity_id(fields["id"], locator=str(self.locator))
+            if fields["id"] != self.entity.id:
                 raise errors.Datam8ValidationError(
                     message=f"Entity ID cannot be changed at {self.locator}",
-                    details={"id": self.entity.id, "requestedId": kwargs["id"]},
+                    details={"id": self.entity.id, "requestedId": fields["id"]},
                 )
-        new_entity = self.entity.model_copy(update=kwargs, deep=True)
+        new_entity = self.entity.model_copy(update=fields, deep=True)
 
         # Extra fields represent user-defined metadata on extensible base entities. Partial
         # updates can include every required field, so callers must mark replacements explicitly.
         extra_fields = new_entity.__pydantic_extra__
         if extra_fields is not None and type(new_entity).model_config.get("extra") == "allow":
             if replace_extra_fields:
-                for name in set(extra_fields) - set(kwargs):
+                for name in set(extra_fields) - set(fields):
                     extra_fields.pop(name)
             for name in delete_extra_fields:
                 extra_fields.pop(name, None)

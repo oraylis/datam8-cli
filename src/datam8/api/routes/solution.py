@@ -99,23 +99,15 @@ async def get_full_solution() -> JSONResponse:
             case _:
                 base_entities.append(wrapper)
 
-    empty_base_collections = []
-    base_root, _ = model.model_roots
-    if base_root.is_dir():
-        for source_file in base_root.rglob("*.json"):
-            collection = b.BaseEntities.from_json_file(source_file).root
-            data = collection.model_dump(mode="json", by_alias=True, exclude_none=True)
-            entity_type = data.get("type")
-            if not isinstance(entity_type, str):
-                continue
-            values = data.get(entity_type)
-            if isinstance(values, list) and not values:
-                empty_base_collections.append(
-                    EmptyBaseCollection(
-                        entityType=entity_type,
-                        sourceFile=utils.relative_path(source_file, model.solution_root).as_posix(),
-                    )
-                )
+    populated = {wrapper.source_file for wrapper in base_entities}
+    empty_base_collections = [
+        EmptyBaseCollection(
+            entityType=entity_type.value,
+            sourceFile=utils.relative_path(path, model.solution_root).as_posix(),
+        )
+        for path, entity_type in model.empty_base_collections.items()
+        if path not in populated
+    ]
 
     response = DumpSolutionResponse(
         solution=model.solution,

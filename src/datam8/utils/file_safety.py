@@ -75,14 +75,14 @@ def file_identity(path: Path) -> FileIdentity:
     return (info.st_dev, info.st_ino) if info.st_ino else path
 
 
-def fingerprint(path: Path, data: bytes | None = None) -> Fingerprint:
+def fingerprint(path: Path, data: bytes | None = None, *, resolved: bool = False) -> Fingerprint:
     if data is None:
         if path.is_dir():
             return path.resolve(), "directory"
         data = _read_file(path)
     if data is None:
         return (path.resolve(), "broken link") if path.is_symlink() else None
-    return path.resolve(), hashlib.sha256(data).hexdigest()
+    return (path if resolved else path.resolve()), hashlib.sha256(data).hexdigest()
 
 
 def absolute_path(path: Path) -> Path:

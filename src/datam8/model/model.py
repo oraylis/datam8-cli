@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from copy import copy
+from hashlib import sha256
 from pathlib import Path
 from stat import S_IMODE
 from threading import Lock
@@ -171,6 +172,8 @@ class Model:
         self._model_files: dict[Path, EntityFileRef] = {}
         """Internal dictionary to allow easy mapping of files and their entities"""
         self._fingerprints: dict[Path, Fingerprint] = {}
+        self._persisted_functions: dict[Path, tuple[functions.SourceReference, ...]] = {}
+        self.empty_base_collections: dict[Path, b.EntityType] = {}
         self._descriptor: Path | None = None
         self._reference_moves: set[Locator] = set()
 
@@ -222,8 +225,15 @@ class Model:
 
             self._model_files[_wrapper.source_file].locators.append(_wrapper.locator)
 
-        for wrapper in self.modelEntities.values():
-            self.track_function_references(wrapper)
+        self._persisted_functions = {
+            wrapper.source_file: functions.references(wrapper.source_file, wrapper.entity)
+            for wrapper in self.modelEntities.values()
+        }
+        for group in self._persisted_functions.values():
+            for ref in group:
+                path = ref.resolve()
+                if path not in self._fingerprints:
+                    self._fingerprints[path] = fingerprint(path, resolved=True)
 
     def track_function_references(self, wrapper: EntityWrapper[Any]) -> None:
         """Snapshot new sources without accepting external edits to known files."""
@@ -805,11 +815,12 @@ class Model:
         metadata_targets: set[Path] = set()
         function_targets: dict[FileIdentity, Path] = {}
         retained_sources: set[FileIdentity] = set()
-        if any(moved._function_moves for _, moved in moves):
+        targets = {target for _, moved in moves for target in moved._function_moves}
+        if targets:
             for wrapper in self.modelEntities.values():
                 if wrapper.locator in source_locators or wrapper.is_deleted:
                     continue
-                for path in functions.source_paths(wrapper):
+                for path in functions.source_paths(wrapper, targets=targets):
                     identity = file_identity(path)
                     retained_sources.add(identity)
                     if (source := wrapper._function_moves.get(path)) is not None:
@@ -1059,11 +1070,14 @@ class Model:
         if source != destination:
             self.require_managed_function_path(destination)
             identity = file_identity(destination)
+            targets = {destination}
             if identity == file_identity(source) or any(
-                identity == file_identity(path)
+                identity == ref.identity(targets)
                 for owner in self.modelEntities.values()
                 if not owner.is_deleted
-                for path in functions.source_paths(owner, exclude=transformation)
+                for ref in functions.references(
+                    owner.source_file, owner.entity, exclude=transformation
+                )
             ):
                 raise errors.Datam8Error(
                     code="conflict",
@@ -1163,30 +1177,45 @@ class Model:
             descriptor = self.solution_root / ".in-memory-model"
         return descriptor, self.model_roots
 
-    def _retained_function_paths(
-        self, changed: set[Locator], deleted: set[Locator], model_root: Path
-    ) -> set[Path]:
-        replaced_files = {
-            wrapper.source_file.resolve()
-            for wrapper in self.modelEntities.values()
-            if wrapper.locator in changed or wrapper.locator in deleted
-        }
-        paths = {
-            path
-            for file in model_root.rglob("*.json")
-            if file.name != ".properties.json" and file.resolve() not in replaced_files
-            for path in functions.persisted_source_paths(file)
-        }
+    def _persisted_references(self, file: Path) -> tuple[functions.SourceReference, ...]:
+        # Always check content, even when timestamps or sizes happen to match. Never
+        # refresh the loaded fingerprint here: a later save still needs to see conflicts.
+        data = file.read_bytes()
+        known = self._fingerprints.get(file)
+        cached = self._persisted_functions.get(file)
+        if cached is not None and known is not None and sha256(data).hexdigest() == known[1]:
+            return cached
+        return functions.references(file, m.ModelEntity.model_validate_json(data))
+
+    def _retained_function_files(
+        self, changed: set[Locator], deleted: set[Locator], model_root: Path, targets: set[Path]
+    ) -> set[FileIdentity]:
+        # Include unsaved edits as well as persisted references outside this save.
+        # Deduplicate before resolving, so each link/fallback is checked just once.
+        replaced: set[Path] = set()
+        refs: set[functions.SourceReference] = set()
+        retained: set[FileIdentity] = set()
         for wrapper in self.modelEntities.values():
+            if wrapper.locator in changed or wrapper.locator in deleted:
+                replaced.add(wrapper.source_file)
             if wrapper.is_deleted:
                 continue
-            for path in functions.source_paths(wrapper):
-                if wrapper.locator not in changed:
-                    paths.add(path)
-                    paths.add(wrapper._function_moves.get(path, path))
-                elif path not in wrapper._function_moves:
-                    paths.add(path)
-        return paths
+            if not wrapper._function_moves:
+                refs.update(functions.references(wrapper.source_file, wrapper.entity))
+                continue
+            for path in functions.source_paths(wrapper, targets=targets):
+                original = wrapper._function_moves.get(path)
+                if original is not None:
+                    if wrapper.locator in changed:
+                        continue
+                    retained.add(file_identity(original))
+                retained.add(file_identity(path))
+
+        for file in model_root.rglob("*.json"):
+            if file.name != ".properties.json" and file not in replaced:
+                refs.update(self._persisted_references(file))
+        retained.update(ref.identity(targets) for ref in refs)
+        return retained
 
     def save(
         self,
@@ -1264,10 +1293,10 @@ class Model:
                     and any(p.is_relative_to(root) for root in roots)
                 }
                 self.check_files(list(on_disk | loaded))
-            moves, deleted_functions, move_sources = self._prepare_function_save(
-                changed_wrappers, deleted_wrappers, roots[1], delete_source
-            )
             created = create_source[0] if create_source is not None else None
+            moves, deleted_functions, move_sources = self._prepare_function_save(
+                changed_wrappers, deleted_wrappers, roots[1], delete_source, created
+            )
             self.check_files([*moves, *moves.values(), *deleted_functions], absent=created)
             for wrapper in changed_wrappers:
                 self.track_function_references(wrapper)
@@ -1288,10 +1317,20 @@ class Model:
             self._fingerprints.update(saved_fingerprints)
             self._reference_moves.difference_update(selected_changes)
             self._model_files.update(saved_refs)
+            for path, ref in saved_refs.items():
+                if not ref.locators and path not in deleted_files and path.is_relative_to(roots[0]):
+                    self.empty_base_collections[path] = ref._type
+                else:
+                    self.empty_base_collections.pop(path, None)
             for wrapper in changed_wrappers:
+                if isinstance(wrapper.entity, m.ModelEntity):
+                    self._persisted_functions[wrapper.source_file] = functions.references(
+                        wrapper.source_file, wrapper.entity
+                    )
                 wrapper._function_moves.clear()
                 wrapper._changed = False
             for wrapper in deleted_wrappers:
+                self._persisted_functions.pop(wrapper.source_file, None)
                 del self[wrapper.locator.entityType][wrapper.locator]
 
             self.cleanup_entity_file_references()
@@ -1304,6 +1343,7 @@ class Model:
         deleted_wrappers: Sequence[EntityWrapperVariant],
         model_root: Path,
         delete_source: Path | None,
+        created: Path | None,
     ) -> tuple[dict[Path, Path], set[Path], set[Path]]:
         # Check references against what will remain on disk after this save.
         moves: dict[Path, Path] = {}
@@ -1319,22 +1359,24 @@ class Model:
                         )
         for wrapper in deleted_wrappers:
             if isinstance(wrapper.entity, m.ModelEntity) and wrapper.source_file.is_file():
-                deleted_functions.update(
-                    path
-                    for path in functions.persisted_source_paths(wrapper.source_file)
+                for ref in self._persisted_references(wrapper.source_file):
+                    path = ref.resolve()
                     if self.is_local_function_path(
                         cast(EntityWrapper[m.ModelEntity], wrapper), path
-                    )
-                )
+                    ):
+                        deleted_functions.add(path)
 
         move_sources = {p for p in moves.values() if self._managed_function_path(p)}
-        if moves or deleted_functions:
-            retained = self._retained_function_paths(
+        if moves or deleted_functions or created is not None:
+            targets = set(moves)
+            if created is not None:
+                targets.add(created)
+            retained_files = self._retained_function_files(
                 {w.locator for w in changed_wrappers},
                 {w.locator for w in deleted_wrappers},
                 model_root,
+                targets,
             )
-            retained_files = {file_identity(path) for path in retained}
             shared_targets = [
                 path for path in moves if path.exists() and file_identity(path) in retained_files
             ]

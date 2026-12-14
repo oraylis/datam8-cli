@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from datam8.errors import Datam8Error
 from datam8.model.model import EntityFileRef
 from datam8.operations import ModelSession, Operation
 from datam8.utils import importer
+from datam8_model.model import ModelEntity
 
 
 @pytest.fixture
@@ -1198,3 +1200,102 @@ def test_pending_move_is_readable_during_generation_and_discarded_on_reload(
     saved = client.get("/functions/1/1").json()["item"]
     assert Path(saved["source_file_path"]) == source
     assert source.is_file() and not target.exists()
+
+
+@pytest.mark.parametrize("target", ["clean.txt", "../Shared/clean"])
+def test_function_move_requires_python_target(function_solution, target):
+    client, _, source = function_solution("clean.py")
+    response = client.post("/functions/1/1/move", json={"newPath": target, "force": True})
+    assert response.status_code == 400
+    assert factory.get_model().get_unsaved_entities() == ([], [])
+    assert source.is_file()
+
+
+@pytest.mark.parametrize("operation", ["create", "move", "entity_move"])
+def test_function_write_cannot_shadow_legacy_source(function_solution, operation):
+    folder = "Core/Before" if operation == "entity_move" else "Core"
+    source = "clean.py" if operation == "entity_move" else "a.py"
+    client, root, original = function_solution(source, folder=folder, neighbour_source="clean.py")
+    legacy = root / "Model/Core/Neighbour/clean.py"
+    legacy.parent.mkdir()
+    legacy.write_bytes(b"# neighbour")
+    assert client.post("/model/reload").status_code == 200
+    metadata = original.with_name("Customer.json")
+    before = metadata.read_bytes()
+    if operation == "create":
+        response = client.post(
+            "/functions/1",
+            json={"stepNo": 4, "name": "New", "source": "clean.py", "sourceCode": "# customer"},
+        )
+    elif operation == "move":
+        response = client.post("/functions/1/1/move", json={"newPath": "clean.py", "force": True})
+    else:
+        response = client.post(
+            "/entities/move-single",
+            json={
+                "from": "modelEntities/Core/Before/Customer",
+                "to": "modelEntities/Core/Customer",
+            },
+        )
+    assert response.status_code == 409, response.text
+    assert factory.get_model().get_unsaved_entities() == ([], [])
+    assert metadata.read_bytes() == before
+    assert original.is_file()
+    assert not (legacy.parent.parent / "clean.py").exists()
+    assert client.post("/model/reload").status_code == 200
+    assert client.get("/functions/2/1").json()["item"]["source_code"] == "# neighbour"
+
+
+def test_direct_file_does_not_conflict_with_explicit_legacy_path(function_solution):
+    client, root, _ = function_solution("a.py", neighbour_source="Neighbour/clean.py")
+    legacy = root / "Model/Core/Neighbour/clean.py"
+    legacy.parent.mkdir()
+    legacy.write_bytes(b"# neighbour")
+    assert client.post("/model/reload").status_code == 200
+    assert client.post("/functions/1/1/move", json={"newPath": "clean.py"}).status_code == 204
+    assert client.post("/model/save").status_code == 204
+    assert client.post("/model/reload").status_code == 200
+    assert client.get("/functions/2/1").json()["item"]["source_code"] == "# neighbour"
+
+
+def test_function_move_rechecks_new_legacy_reference_at_save(function_solution):
+    client, root, original = function_solution("a.py")
+    assert client.post("/functions/1/1/move", json={"newPath": "clean.py"}).status_code == 204
+    folder = root / "Model/Core"
+    row = json.loads((folder / "Customer.json").read_bytes())
+    row.update(id=2, name="Neighbour")
+    row["transformations"][0]["function"]["source"] = "clean.py"
+    (folder / "Neighbour.json").write_text(json.dumps(row), encoding="utf-8")
+    (folder / "Neighbour").mkdir()
+    (folder / "Neighbour/clean.py").write_bytes(b"# legacy")
+    response = client.post("/model/save")
+    assert response.status_code == 409, response.text
+    assert original.is_file()
+    assert not (folder / "clean.py").exists()
+    assert factory.get_model().modelEntities["Core/Customer"].has_changed
+
+
+def test_function_save_reuses_only_unchanged_persisted_references(function_solution, monkeypatch):
+    client, root, source = function_solution("a.py", neighbour_source="b.py")
+    neighbour = root / "Model/Core/Neighbour.json"
+    parse = ModelEntity.model_validate_json
+    parsed = []
+
+    def record(data, **kwargs):
+        entity = parse(data, **kwargs)
+        parsed.append(entity.name)
+        return entity
+
+    monkeypatch.setattr(ModelEntity, "model_validate_json", record)
+    assert client.delete("/functions/1/1").status_code == 204
+    assert parsed == []
+    # Same size and timestamp, new reference. The second deletion must keep a.py.
+    before = neighbour.stat()
+    neighbour.write_bytes(neighbour.read_bytes().replace(b"b.py", b"a.py"))
+    os.utime(neighbour, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert client.delete("/functions/1/2").status_code == 204
+    assert parsed == ["Neighbour"]
+    assert source.is_file()
+    # Discovering the external reference must not clear the original conflict.
+    factory.get_model().modelEntities["Core/Neighbour"].update(displayName="Local")
+    assert client.post("/model/save").status_code == 409

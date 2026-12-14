@@ -169,6 +169,9 @@ editor. Runtime configuration changes and process failure may require a restart.
 - A bare function filename first resolves beside the entity JSON, then in its
   same-named subdirectory for older solutions. Renaming an entity keeps function
   files in place and persists an explicit relative path when that fallback was used.
+  A create or move that would redirect another transformation away from a legacy
+  file returns HTTP 409, even with `force`. Saving rechecks persisted references
+  under the solution lock, including references added since the move was staged.
 - Saving deleted entities also deletes their referenced local function files that
   no surviving entity uses. Missing files are tolerated; shared files, sources
   outside the entity directory and unrelated files are retained. Rename/move copies
@@ -191,7 +194,8 @@ editor. Runtime configuration changes and process failure may require a restart.
   targets before marking any entities changed. A collision preserves pending edits.
 - Function move requests stage the new path for the next `/model/save`. A source
   still referenced after the save is kept. The destination must be under the
-  configured model or base directory. Even with `force`, a move cannot replace a
+  configured model or base directory. A new move destination must end in `.py`
+  both as supplied and after link resolution. Even with `force`, a move cannot replace a
   source used by another transformation, including one on the same entity.
   Function source updates replace the file atomically and leave pending model
   changes unsaved. Updates return `409` when the path is the source or destination
@@ -326,7 +330,10 @@ editor. Runtime configuration changes and process failure may require a restart.
 
 - `solution`: parsed solution metadata.
 - `base_entities`: typed base entity wrappers (`entity` contains the typed entity).
-- `empty_base_collections`: valid empty base collections with `entityType` and `sourceFile`, so clients can retain empty files after reload.
+- `empty_base_collections` lists valid empty base collections with `entityType` and
+  `sourceFile`. Like the other collections it reflects the loaded model. Adding
+  the first row hides the entry, and saving the last row's deletion restores it
+  if the schema permits an empty list. External edits appear on reload.
 - `model_entities`: model entity wrappers; `locator` is a locator object.
 - `folder_entities`: folder entity wrappers from the loaded model.
 

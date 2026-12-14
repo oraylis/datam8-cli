@@ -171,6 +171,19 @@ def test_apply_can_update_a_newly_referenced_function(workspace):
     assert shown["item"]["sourceCode"] == "# changed"
 
 
+@pytest.mark.parametrize(
+    "extra", [{"delete_extra_fields": ["owner"]}, {"replace_extra_fields": "x"}]
+)
+def test_cli_update_preserves_custom_fields_named_like_options(workspace, extra):
+    path = workspace.parent / "base/PropertyValues.json"
+    row = {"property": "mode", "name": "Default", "owner": "keep", **extra}
+    path.write_text(
+        json.dumps({"type": "propertyValues", "propertyValues": [row]}), encoding="utf-8"
+    )
+    run(workspace, "update", "propertyValues/mode/Default", "--data", '{"displayName":"Changed"}')
+    assert json.loads(path.read_bytes())["propertyValues"] == [{**row, "displayName": "Changed"}]
+
+
 def test_function_lifecycle_and_folder_move(workspace):
     locator = "modelEntities/Raw/Customer"
     created = run(workspace, "create", locator, "--data", json.dumps(entity_data()))
@@ -207,6 +220,8 @@ def test_function_lifecycle_and_folder_move(workspace):
         code=2,
     )
     run(workspace, "functions", "update", locator, "--step-no", "1", "--code", "# changed\n")
+    assert file.read_text() == "# changed\n"
+    run(workspace, "functions", "move", locator, "clean.txt", "--name", "Clean", code=2)
     assert file.read_text() == "# changed\n"
     run(workspace, "functions", "move", locator, "scripts/clean.py", "--name", "Clean")
     assert not file.exists()
