@@ -1259,18 +1259,16 @@ class Model:
                 code="conflict", message="Save the entire model to commit reference changes."
             )
 
-        # group change entities by file to minimize disk operations
+        # Every registered wrapper points to its metadata file. Group by that
+        # exact path (not a resolved path), so existing file references, including
+        # collections and same-file renames, keep their original keys.
         file_to_wrappers: dict[Path, dict[str, list[EntityWrapperVariant]]] = {}
-
-        for _p, file_ref in self._model_files.items():
-            to_be_saved = {
-                "changed": [w for w in changed_wrappers if w.locator in file_ref.locators],
-                "deleted": [w for w in deleted_wrappers if w.locator in file_ref.locators],
-            }
-            if len(to_be_saved["deleted"]) == 0 and len(to_be_saved["changed"]) == 0:
-                continue
-
-            file_to_wrappers[_p] = to_be_saved
+        for state, group in (("changed", changed_wrappers), ("deleted", deleted_wrappers)):
+            for wrapper in group:
+                path = wrapper.source_file
+                file_to_wrappers.setdefault(path, {"changed": [], "deleted": []})[state].append(
+                    wrapper
+                )
 
         logger.info(
             "Saving %s changed files, with %s changed entities and %s deleted entities",
