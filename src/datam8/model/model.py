@@ -1217,6 +1217,74 @@ class Model:
         retained.update(ref.identity(targets) for ref in refs)
         return retained
 
+    def patch_schema_entities(
+        self, items: Sequence[tuple[str, dict[str, Any], int | None]], /
+    ) -> None:
+        """Apply schema-refresh metadata atomically to a clean model."""
+        if any(w.has_changed or w.is_deleted for w in self.get_entity_iterator()):
+            raise errors.Datam8Error(
+                code="conflict", message="Save or discard pending model changes before applying a batch."
+            )
+
+        editable = {"attributes", "description", "properties", "sources"}
+        seen: set[Locator] = set()
+        changes: list[tuple[EntityWrapper[m.ModelEntity], dict[str, Any]]] = []
+        for raw_locator, patch, expected_id in items:
+            if not raw_locator.removeprefix("/").startswith("modelEntities/"):
+                raise errors.Datam8ValidationError(
+                    message=f"Expected a model entity locator: {raw_locator}"
+                )
+            locator = Locator.from_path(raw_locator)
+            if locator.entityName is None or locator in seen:
+                raise errors.Datam8ValidationError(
+                    message=f"Expected a distinct model entity locator: {raw_locator}"
+                )
+            if not patch or patch.keys() - editable:
+                raise errors.Datam8ValidationError(
+                    message="Supply only attributes, description, properties or sources.",
+                    details={"locator": raw_locator},
+                )
+            if locator not in self.modelEntities:
+                raise errors.Datam8Error(
+                    code="not_found", message=f"Entity was not found in model: {raw_locator}"
+                )
+            wrapper = self.modelEntities[locator]
+            if expected_id is not None and wrapper.entity.id != expected_id:
+                raise errors.Datam8Error(
+                    code="conflict", message=f"Entity has changed identity: {raw_locator}"
+                )
+            seen.add(locator)
+            changes.append((wrapper, patch))
+
+        # apply_patch replaces rather than mutates the original entity. Keep the
+        # originals for retries if validation, fingerprinting or the journal fails.
+        original_entities = [
+            (wrapper, wrapper.entity, wrapper.resolved, wrapper._properties)
+            for wrapper, _ in changes
+        ]
+        original_fingerprints = self._fingerprints.copy()
+        try:
+            for wrapper, patch in changes:
+                wrapper.apply_patch(patch)
+                if "properties" in patch:
+                    wrapper._properties = {}
+                    wrapper.resolved = False
+                    try:
+                        self.resolve_wrapper(wrapper)
+                    except Exception as error:
+                        raise errors.Datam8ValidationError(
+                            message=f"Cannot resolve property references at {wrapper.locator}."
+                        ) from error
+            self.save()
+        except Exception:
+            for wrapper, original, resolved, properties in original_entities:
+                wrapper.entity = original
+                wrapper.resolved = resolved
+                wrapper._properties = properties
+                wrapper._changed = False
+            self._fingerprints = original_fingerprints
+            raise
+
     def save(
         self,
         locator: str | None = None,

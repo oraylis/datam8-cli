@@ -17,12 +17,12 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from datam8 import config, factory, generate, model, opts
+from datam8 import config, errors, factory, generate, model, opts
 
 from .responses import Response204NoContent
 
@@ -78,6 +78,36 @@ class SaveBody(BaseModel):
 @model_router.post("/save")
 async def model_save(body: SaveBody | None = None) -> Response:
     factory.get_model().save(body.locator if body is not None else None)
+    return Response204NoContent()
+
+
+class SchemaPatchItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    locator: str
+    patch: dict[str, Any]
+    expected_id: Annotated[int | None, Field(alias="expectedId", gt=0, strict=True)] = None
+
+
+class SchemaPatchBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: Annotated[list[SchemaPatchItem], Field(min_length=1)]
+
+
+@model_router.post("/patch-batch", status_code=204)
+async def model_patch_batch(body: SchemaPatchBatch) -> Response:
+    """Apply schema-refresh patches and persist them as one journaled save."""
+    try:
+        factory.get_model().patch_schema_entities(
+            [(item.locator, item.patch, item.expected_id) for item in body.items]
+        )
+    except HTTPException as error:
+        # Legacy entity PATCH uses 520 for model validation. Keep that endpoint's
+        # response unchanged, but give this batch API the standard error envelope.
+        if error.status_code != 520:
+            raise
+        raise errors.Datam8ValidationError(
+            message="Invalid model metadata in schema patch.", details={"errors": error.detail}
+        ) from error
     return Response204NoContent()
 
 

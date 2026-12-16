@@ -69,6 +69,22 @@ returns `{ "solutionPath": "..." }`. It accepts an absolute `saveDir`, a
 settings and creates the referenced directories and default Base entities before
 returning. `schemaVersion` is managed by the backend.
 
+## Atomic schema refresh
+
+Post a nonempty `items` array to `/model/patch-batch` to update existing model entities:
+
+```json
+{"items":[{"locator":"modelEntities/Core/Customer","expectedId":123,"patch":{"description":"Refreshed"}}]}
+```
+
+Each locator must be distinct. Supply one or more of `attributes`, `description`,
+`properties` and `sources`; absent fields remain unchanged. The optional
+`expectedId` guards against applying a refresh to a different entity at the same
+locator. The backend rejects invalid metadata, including unresolved properties,
+and refuses to commit on top of existing unsaved edits or changed files. Success
+returns 204 after one journaled model save. A failed batch leaves no new pending
+patches; reload before retrying if the solution changed outside the backend.
+
 ## Desktop workspace switching
 
 `serve --workspace-switch` opts a token-authenticated, loopback server into desktop
