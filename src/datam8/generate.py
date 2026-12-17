@@ -32,6 +32,7 @@ import jinja2
 
 from datam8 import config, errors, logging, model, utils
 from datam8.utils import cache, importer
+from datam8.utils.file_safety import validate_clean_output
 from datam8_model.solution import GeneratorTarget
 
 logger = logging.getLogger(__name__)
@@ -84,20 +85,36 @@ def __generate_output_unsafe(
     /,
     _config: GeneratorConfig,
 ) -> Path:
-    payload_cache = cache.Cache()
+    clean_destination = None
+    if _config.clean_output:
+        root = config.solution_folder_path.resolve()
+        solution = model.solution
+        protected = [
+            root / path
+            for path in (
+                solution.modelPath,
+                solution.basePath,
+                solution.pluginsPath,
+                solution.diagramPath,
+            )
+            if path is not None
+        ]
+        protected.extend(root / target.sourcePath for target in solution.generatorTargets)
+        clean_destination = validate_clean_output(_config.output_path, root, protected)
 
     importer.enable_target_modules(_config.module_path)
     modules = importer.load_modules(_config.module_path)
 
     logger.info(f"Loaded {len(modules)} modules with {len(payload_functions)} payload(s)")
 
-    if _config.clean_output and _config.output_path.exists():
+    if clean_destination is not None and clean_destination.exists():
         logger.warning("Cleaning output...")
-        utils.delete_path(_config.output_path, recursive=True)
+        utils.delete_path(clean_destination, recursive=True)
 
     if not _config.output_path.exists():
         utils.mkdir(_config.output_path, recursive=True)
 
+    payload_cache = cache.Cache()
     selected_payloads = {
         order: [
             payload
@@ -215,7 +232,7 @@ async def render_payload(
 
     template_loader = jinja2.FileSystemLoader([_config.template_path, config.solution_folder_path])
     template_env = jinja2.Environment(loader=template_loader, undefined=jinja2.StrictUndefined)
-    template_path = _config.target.sourcePath / payload.template_path
+    template_path = payload.template_path
 
     try:
         template = template_env.get_template(template_path.as_posix())
@@ -244,7 +261,10 @@ async def render_payload(
         if result is not None
     ]
 
-    if len(results) > 0:
+    for result in results:
+        if isinstance(result, errors.Datam8ValidationError):
+            raise result
+    if results:
         return Exception(results)
 
     logger.info(f"Rendered template {payload.template_path} from payload {payload.name}")
@@ -286,7 +306,7 @@ async def render_template(
         file_name, _, line_no, _ = errors.extract_details(err)
         logger.error(
             "Template '%s' threw error during rendering at line %s: %s",
-            Path(file_name).relative_to(config.solution_folder_path),
+            file_name,
             line_no,
             err,
         )
@@ -330,11 +350,11 @@ class GeneratorConfig:
 
     @property
     def module_path(self) -> Path:
-        return config.solution_folder_path / self.target.sourcePath / "__modules"
+        return self.template_path / "__modules"
 
     @property
     def template_path(self) -> Path:
-        return config.solution_folder_path / self.target.sourcePath
+        return config.resolve_solution_path(self.target.sourcePath)
 
     @property
     def output_path(self) -> Path:

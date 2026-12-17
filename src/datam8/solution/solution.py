@@ -18,6 +18,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import io
+import json
 import os
 import shutil
 import urllib.request
@@ -29,7 +30,8 @@ from typing import Any, Final
 
 from pydantic import ValidationError
 
-from datam8 import config, errors, model, utils
+from datam8 import config, errors, parser, utils
+from datam8.utils.file_safety import solution_lock
 from datam8_model import base as b
 from datam8_model import solution as s
 
@@ -40,21 +42,15 @@ SAMPLE_SOLUTION_DOWNLOAD_URL: Final[str] = (
 )
 
 
-def _copy_default_base_entities(base_path: Path) -> None:
-    standard_files_path = resources.files("datam8.solution")
-
-    # generate a list of default file names
+def _default_base_files(base_path: Path) -> dict[Path, bytes]:
+    defaults = resources.files("datam8.solution")
     files = [
         f"{kind.value[0].upper() + kind.value[1:]}.json"
         for kind in b.EntityType
-        # except models, folders and data_modules, as those are handled differently
         if kind
         not in (b.EntityType.MODEL_ENTITIES, b.EntityType.FOLDERS, b.EntityType.DATA_MODULES)
     ]
-
-    for file_name in files:
-        src_path = standard_files_path.joinpath(file_name)
-        shutil.copy(str(src_path), base_path / file_name)
+    return {base_path / name: defaults.joinpath(name).read_bytes() for name in files}
 
 
 def init_solution(solution_path: Path, settings: dict[str, Any] | None = None) -> None:
@@ -82,32 +78,59 @@ def init_solution(solution_path: Path, settings: dict[str, Any] | None = None) -
     except ValidationError as err:
         raise errors.Datam8ValidationError(message=f"Invalid solution settings: {err}") from err
 
-    solution_root = solution_path.parent.resolve()
-    solution_dirs = [solution.basePath, solution.modelPath, solution.pluginsPath]
-    if solution.diagramPath:
-        solution_dirs.append(solution.diagramPath)
+    solution_path = solution_path.parent.resolve() / solution_path.name
+    solution_root = solution_path.parent
+    base_path = config.resolve_solution_path(solution.basePath, root=solution_root)
+    configured = [solution.basePath, solution.modelPath, solution.pluginsPath]
+    if solution.diagramPath is not None:
+        configured.append(solution.diagramPath)
     for target in solution.generatorTargets:
-        solution_dirs.extend((target.sourcePath, target.outputPath))
-    directories = {solution_root / directory for directory in solution_dirs}
-    for directory in directories:
-        if not directory.resolve().is_relative_to(solution_root):
-            raise errors.Datam8ValidationError(
-                message="Solution paths must stay inside the solution directory"
-            )
+        configured.extend((target.sourcePath, target.outputPath))
+    directories = {config.resolve_solution_path(path, root=solution_root) for path in configured}
+    data = parser.dump_solution_settings(solution, values, exclude_unset=True, exclude_none=True)
+    descriptor = (json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n").encode()
 
-    utils.mkdir(solution_path.parent, recursive=True)
+    with solution_lock(solution_path):
+        needed = set()
+        for directory in directories | {solution_root}:
+            for parent in (directory, *directory.parents):
+                if parent.is_dir():
+                    break
+                if parent.exists() or parent.is_symlink() or parent == solution_path:
+                    raise errors.Datam8ValidationError(message=f"Expected a directory: {parent}")
+                needed.add(parent)
 
-    with open(solution_path, "x", encoding="utf-8", newline="\n") as _f:
-        _f.write(solution.model_dump_json(**model.MODEL_DUMP_OPTIONS))
+        if any(path.is_file() for path in base_path.rglob("*.json")):
+            # Base files can use custom names and collections. Reuse the whole existing layout.
+            files = {}
+        else:
+            files = _default_base_files(base_path)
+        files.update({directory / ".gitkeep": b"" for directory in directories & needed})
+        files[solution_path] = descriptor
+        for path in files:
+            if path.exists() or path.is_symlink() or path in needed:
+                raise errors.Datam8ValidationError(
+                    message=f"Solution initialization conflicts with: {path}"
+                )
 
-    for directory in directories:
-        utils.mkdir(directory, recursive=True)
-        gitkeep = directory / ".gitkeep"
-        if not gitkeep.exists():
-            with open(gitkeep, "x", encoding="utf-8") as _f:
-                _f.write("")
-
-    _copy_default_base_entities(solution_root / solution.basePath)
+        made_directories = []
+        made_files = []
+        try:
+            for directory in sorted(needed, key=lambda p: len(p.parts)):
+                directory.mkdir()
+                made_directories.append(directory)
+            # Publish the descriptor last. Exclusive creation also guards against late collisions.
+            for path, content in files.items():
+                with path.open("xb") as stream:
+                    made_files.append(path)
+                    stream.write(content)
+        except BaseException:
+            for path in reversed(made_files):
+                path.unlink()
+            for directory in reversed(made_directories):
+                if not any(directory.iterdir()):
+                    directory.rmdir()
+            raise
 
 
 def init_solution_from_sample(solution_path: Path) -> str:

@@ -18,6 +18,8 @@
 
 """Inspect the solution descriptor without dumping the metadata model."""
 
+import asyncio
+
 import typer
 
 from datam8 import config, opts, parser
@@ -63,7 +65,10 @@ def update(
 ):
     """Update solution settings from a partial JSON object."""
     common.main_callback(solution_path, log_level, version)
-    result = {"item": update_solution_file(config.solution_path, common.input_value(data, file))}
+    updated = asyncio.run(
+        update_solution_file(config.solution_path, common.input_value(data, file))
+    )
+    result = {"item": updated.solution_settings}
     if not json_output:
         import rich
 

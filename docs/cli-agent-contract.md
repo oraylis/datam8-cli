@@ -47,6 +47,15 @@ returning full entities. All model changes are saved before success is returned.
 Model-entity create, clone and import also return a compact `item` with locator
 and assigned ID, avoiding a follow-up read just to obtain the ID.
 
+`sourceFile` and receipt file paths are relative to the solution, including
+`../` for external files. Files on a different Windows drive use absolute paths.
+Function paths resolve from the entity file and may refer to a shared `.py` file
+in a configured model or base directory. Existing absolute references can be read.
+
+Entity and folder moves check their destinations before staging changes. Saves
+remove empty directories below the configured Model or Base root and preserve
+the roots themselves, including for external paths.
+
 `create --source-file Base/Custom/Types.json` selects an existing same-type Base
 collection. The API's [target checks](backend-contract.md#entity-and-function-invariants)
 also apply here. Omitting the option preserves default placement. The eight Base
@@ -96,9 +105,18 @@ contain the zero-based `index`, `op` and mutation receipt.
 
 On the first execution failure the process stops with a nonzero exit code and
 returns `results` for completed operations, `failedIndex` and `error`. Earlier
-saves remain in place. There is no rollback or file transaction; a failing
-filesystem operation can itself have partial effects. Unexecuted operations do
-not run. Each following CLI invocation reloads persisted state.
+saves remain in place. Each model save journals its own affected files and
+restores them if that save fails. An interrupted save is recovered on the next
+load of the same solution. The batch has no transaction covering all commands.
+Unexecuted operations do not run. Each following CLI invocation reloads
+persisted state.
+
+Locking uses the resolved `.dm8s` path and the local system temporary directory.
+For `locked`, retry after the other operation finishes. For a file change
+reported as `conflict`, reload the affected files and review the changes first.
+Use one descriptor for concurrent DataM8 operations on writable Model and Base
+directories. Nested descriptors resolve configured paths from their own
+directory, including parent-relative and absolute paths.
 
 Additional operation arguments use these JSON names:
 
@@ -133,11 +151,15 @@ All commands below support `--solution` and `--json`:
   --source RELATIVE_PATH --file CODE_FILE` creates the transformation and source
   without overwriting existing files. `--code TEXT` is an alternative to `--file`.
   Update uses the same code input and a step/name selector. Move takes a relative
-  destination. Delete removes the transformation and only its unshared local file.
+  `.py` destination inside Model or Base, including shared directories. Create and
+  move reject destinations that would redirect an existing legacy reference.
+  Delete removes the transformation and only its unshared local file.
   Generic metadata editing does not imply function file creation/deletion.
 - `solution update --data JSON` (or `--file FILE`, with `-` for stdin) applies a partial
   solution settings update and writes the `.dm8s` file. Paths are read and written in
   their original spelling. A supplied `generatorTargets` list replaces the existing list.
+  The resulting `basePath` and `modelPath` must point to existing directories.
+  An invalid root returns `validation_error` and leaves the descriptor unchanged.
 - `plugins list`, `plugins show ID`, `plugins ui-schema ID`,
   `plugins data-type-mappings ID` and `plugins connection-properties ID` inspect
   connector configuration without creating a connection.

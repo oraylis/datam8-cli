@@ -54,6 +54,18 @@ def test_cleanup_preserves_directories_with_remaining_files(tmp_path):
     assert retained.read_text(encoding="utf-8") == "keep"
 
 
+def test_cleanup_preserves_nested_configured_roots(tmp_path):
+    model_root = tmp_path / "Model"
+    base_root = model_root / "Base"
+    (base_root / "Empty").mkdir(parents=True)
+    (model_root / "Discard/Empty").mkdir(parents=True)
+
+    cleanup_directory(model_root, model_root, preserve=(base_root,))
+
+    assert (base_root / "Empty").is_dir()
+    assert not (model_root / "Discard").exists()
+
+
 @parametrize_with_cases("algorithm", cases=AlgorithmCases, glob="*_valid")
 @parametrize_with_cases("input", cases=HashCases, glob="*_valid")
 def test_hasher_hash(input, algorithm):

@@ -1,11 +1,12 @@
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 from builtin_plugins.solution import create_solution
 from fastapi.testclient import TestClient
 
-from datam8 import config, factory
+from datam8 import config, factory, utils
 from datam8.api.app import create_app
 from datam8.errors import Datam8ValidationError
 from datam8.plugins.builtins.odcs import OdcsFile
@@ -34,6 +35,11 @@ def mixed_solution(tmp_path, builtin_environment):
         tmp_path / settings["basePath"] / "Properties.json",
         {"type": "properties", "properties": [{"name": "Comment", "displayName": LEGACY}]},
         "cp1252",
+    )
+    write(
+        tmp_path / settings["basePath"] / "DataSources.json",
+        {"type": "dataSources", "dataSources": []},
+        "utf-8",
     )
     model = tmp_path / settings["modelPath"] / "Stage"
     write(
@@ -114,9 +120,39 @@ def test_loading_mixed_solution_converts_only_legacy_json_once(mixed_solution, c
             for item in response.json()["model_entities"]
         }
         assert descriptions == {"Legacy": LEGACY, "Unicode": "für 東京"}
+        assert response.json()["empty_base_collections"] == [
+            {"entityType": "dataSources", "sourceFile": "Basis für Größe/DataSources.json"}
+        ]
 
     assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in after} == after
     assert "Converted Windows-1252 JSON" not in caplog.text
+
+
+def test_full_solution_reports_empty_collection_in_external_base_directory(
+    mixed_solution, tmp_path_factory
+):
+    external_base = tmp_path_factory.mktemp("external-base")
+    shutil.copytree(mixed_solution.parent / "Basis für Größe", external_base, dirs_exist_ok=True)
+    collection_file = external_base / "DataSources.json"
+    assert json.loads(collection_file.read_text(encoding="utf-8"))["dataSources"] == []
+
+    settings = json.loads(mixed_solution.read_bytes().decode("cp1252"))
+    settings["basePath"] = str(external_base)
+    mixed_solution.write_text(json.dumps(settings), encoding="utf-8")
+    config.set_solution(mixed_solution)
+    factory.create_model()
+
+    with TestClient(create_app()) as client:
+        assert client.post("/model/reload").status_code == 200
+        response = client.get("/solution/full")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["empty_base_collections"] == [
+        {
+            "entityType": "dataSources",
+            "sourceFile": utils.relative_path(collection_file, mixed_solution.parent).as_posix(),
+        }
+    ]
 
 
 @pytest.mark.parametrize("broken", [b'{"description":"\x81"}', b'{"description":"f\xfcr", broken}'])

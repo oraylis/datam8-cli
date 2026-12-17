@@ -49,7 +49,8 @@ async def get_all_functions() -> MultiItemResponse[functions.Function]:
     repo = factory.get_model().modelEntities
 
     for wrapper in repo.values():
-        funcs.extend(functions.get_functions(wrapper))
+        if not wrapper.is_deleted:
+            funcs.extend(functions.get_functions(wrapper))
 
     return MultiItemResponse.from_list(funcs)
 
@@ -150,7 +151,7 @@ async def delete_function_with_name(modelEntityId: int, name: str) -> Response:
 
 def _update_function(id: int, step_no_or_name: str | int, source_code: str) -> None:
     wrapper = _get_wrapper_by_id(id)
-    functions.update_function(wrapper, step_no_or_name, source_code)
+    factory.get_model().update_function(wrapper, step_no_or_name, source_code)
 
 
 @functions_router.post("/{modelEntityId:int}/{stepNo:int}")
@@ -190,9 +191,17 @@ def _move_function(
     modelEntityId: int, step_no_or_name: int | str, new_path: Path, force: bool
 ) -> None:
     wrapper, func = _get_wrapper_function(modelEntityId, step_no_or_name)
-    functions.move_function(
-        wrapper, func.transformation, wrapper.source_file.parent / new_path, force=force
-    )
+    directory = wrapper.source_file.parent.resolve()
+    destination = functions.move_destination(wrapper, func.transformation, new_path.as_posix())
+    if destination != func.source_file_path:
+        factory.get_model().stage_function_move(
+            wrapper,
+            func.transformation,
+            func.source_file_path,
+            destination,
+            directory=directory,
+            force=force,
+        )
 
 
 @functions_router.post("/{modelEntityId:int}/{stepNo:int}/move")

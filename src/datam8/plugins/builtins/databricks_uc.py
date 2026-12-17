@@ -638,12 +638,14 @@ class DatabricksUnityCatalog(Plugin):
             )
         return TableMetadata(
             pl.DataFrame(rows),
-            SourceObject(
-                schema=f"{parts[0]}.{parts[1]}",
-                name=parts[2],
-                type=payload.get("table_type", "TABLE"),
-                description=payload.get("comment"),
-                sourceOverride={"sourceLocation": _quoted_name(parts)},
+            SourceObject.from_dict(
+                {
+                    "schema": f"{parts[0]}.{parts[1]}",
+                    "name": parts[2],
+                    "type": payload.get("table_type", "TABLE"),
+                    "description": payload.get("comment"),
+                    "sourceOverride": {"sourceLocation": _quoted_name(parts)},
+                }
             ),
         )
 
