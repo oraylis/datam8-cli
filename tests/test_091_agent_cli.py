@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 from datam8 import config, factory, solution, utils
 from datam8.api.app import create_app
 from datam8.app import app
+from datam8.utils.file_safety import solution_lock
 
 
 @pytest.fixture
@@ -510,6 +511,70 @@ def test_solution_update_cli_and_api_share_validation(workspace, monkeypatch):
     assert response.json()["generatorTargets"][0]["name"] == "api"
     assert factory.get_model().solution.generatorTargets[0].name == "api"
     assert json.loads(workspace.read_text(encoding="utf-8"))["generatorTargets"][0]["name"] == "api"
+
+
+@pytest.mark.parametrize("field", ["basePath", "modelPath"])
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_solution_update_requires_directories(workspace, monkeypatch, field, kind):
+    original = workspace.read_bytes()
+    value = "../nowhere" if kind == "missing" else workspace.name
+    patch = {field: value}
+    result = run(workspace, "solution", "update", "--data", json.dumps(patch), code=2)
+    assert result["error"]["code"] == "validation_error"
+    assert result["error"]["details"]["field"] == field
+    assert workspace.read_bytes() == original
+
+    config.set_solution(workspace)
+    monkeypatch.setattr(config, "lazy", True)
+    monkeypatch.setattr(factory, "_model", None)
+    active = factory.create_model()
+    client = TestClient(create_app())
+    response = client.patch("/solution", json=patch)
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "validation_error"
+    assert response.json()["details"]["field"] == field
+    assert workspace.read_bytes() == original
+    assert factory.get_model() is active
+
+
+def test_solution_update_accepts_empty_external_directories(workspace, tmp_path_factory):
+    external = tmp_path_factory.mktemp("shared")
+    (external / "Base").mkdir()
+    (external / "Model").mkdir()
+    patch = {
+        "basePath": (external / "Base").relative_to(workspace.parent, walk_up=True).as_posix(),
+        "modelPath": (external / "Model").as_posix(),
+    }
+    run(workspace, "solution", "update", "--data", json.dumps(patch))
+    settings = json.loads(workspace.read_bytes())
+    assert {field: settings[field] for field in patch} == patch
+
+
+def test_solution_update_distinguishes_lock_from_external_changes(workspace, monkeypatch):
+    config.set_solution(workspace)
+    monkeypatch.setattr(factory, "_model", None)
+    factory.create_model()
+    client = TestClient(create_app())
+    patch = {"diagramPath": "NewDiagrams"}
+    original = workspace.read_bytes()
+    with solution_lock(workspace):
+        response = client.patch("/solution", json=patch)
+        assert response.status_code == 409
+        assert response.json()["code"] == "locked"
+        assert "retry" in response.json()["hint"]
+        assert "Try again" in response.json()["message"]
+        result = run(workspace, "solution", "update", "--data", json.dumps(patch), code=1)
+        assert result["error"]["code"] == "locked"
+        assert workspace.read_bytes() == original
+
+    assert client.patch("/solution", json=patch).status_code == 200
+    external = workspace.read_bytes() + b"\n"
+    workspace.write_bytes(external)
+    response = client.patch("/solution", json={"diagramPath": "Other"})
+    assert response.status_code == 409
+    assert response.json()["code"] == "conflict"
+    assert response.json()["details"]["files"] == [str(config.solution_path)]
+    assert workspace.read_bytes() == external
 
 
 def test_solution_update_rejects_unloadable_candidate_without_writing(workspace, monkeypatch):

@@ -32,9 +32,9 @@ from datam8.model import EntityWrapper
 from datam8.model.model import Model, class_from_type
 from datam8.plugins.navigation import normalize_source_item
 from datam8.utils.file_safety import (
-    check_fingerprints,
     fingerprint,
     recover_model_save,
+    replace_file,
     solution_lock,
     staged_file,
 )
@@ -174,6 +174,16 @@ async def update_solution_file(
                 message="Invalid solution update",
                 details=err.errors(include_input=False, include_url=False),
             ) from err
+        for field, directory in (("basePath", updated.basePath), ("modelPath", updated.modelPath)):
+            try:
+                valid = config.resolve_solution_path(directory, root=solution_path.parent).is_dir()
+            except (OSError, RuntimeError, ValueError):
+                valid = False
+            if not valid:
+                raise errors.Datam8ValidationError(
+                    message=f"{field} must point to an existing directory: {directory}",
+                    details={"field": field, "path": str(directory)},
+                )
         persisted = parser.dump_solution_settings(
             updated, data, exclude_unset=True, exclude_none=True
         )
@@ -191,8 +201,7 @@ async def update_solution_file(
                 raise errors.Datam8ValidationError(
                     message=f"Cannot load solution with the updated settings: {err}"
                 ) from err
-            check_fingerprints({solution_path: original_fingerprint})
-            candidate.replace(solution_path)
+            replace_file(candidate, solution_path, expected={solution_path: original_fingerprint})
         updated_model.bind_descriptor(solution_path, content=content)
         return updated_model
 

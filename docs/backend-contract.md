@@ -162,6 +162,9 @@ editor. Runtime configuration changes and process failure may require a restart.
   metadata as supplied and leaves existing plugin, template and output directories intact.
 - `PATCH /solution` merges a partial update into the descriptor and validates the whole
   result, including loading the candidate model, before replacing the descriptor.
+  Both `basePath` and `modelPath` must resolve to existing directories. Missing
+  directories and file paths return HTTP 400 (`validation_error`) with the field
+  and path in `details`. The active model and descriptor remain unchanged.
   A supplied `generatorTargets` list replaces the existing list.
   Paths are written as supplied, and existing relative or absolute output paths remain
   supported. `schemaVersion` is managed by migrations. The API reloads the active
@@ -180,9 +183,15 @@ editor. Runtime configuration changes and process failure may require a restart.
   restores those files. Loading the same descriptor recovers an interrupted save
   from its journal, using the configured Model and Base roots. Directory cleanup
   runs after the save has committed.
+  On POSIX, new model and Function files follow the process umask. Replacements
+  preserve file permissions and the recovery journal is private to the owner.
+  Windows file replacement retries brief sharing or access failures before
+  reporting a persistent error.
 - The lock coordinates DataM8 processes on the same host when they use the same
   resolved descriptor and system temporary directory. Concurrent writes to shared
   Model or Base directories through different descriptors are unsupported.
+  A busy lock returns HTTP 409 (`locked`). Wait for the operation to finish
+  and retry the request.
   Nested descriptors resolve relative paths from their own directories and can
   reference shared files. File fingerprints detect changes before a save.
   External editors can still write independently of the lock.

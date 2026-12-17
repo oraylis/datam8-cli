@@ -5,10 +5,12 @@ import hashlib
 import json
 import os
 import stat
+import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import NamedTemporaryFile, gettempdir
+from tempfile import gettempdir
+from uuid import uuid4
 
 from datam8.errors import Datam8Error, Datam8ValidationError
 
@@ -30,7 +32,9 @@ def solution_lock(solution: Path) -> Iterator[None]:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as err:
             raise Datam8Error(
-                code="conflict", message="Solution is in use by another operation."
+                code="locked",
+                message="Solution is in use by another operation. Try again shortly.",
+                hint="Wait for the other operation to finish, then retry the request.",
             ) from err
         yield
 
@@ -38,20 +42,22 @@ def solution_lock(solution: Path) -> Iterator[None]:
 @contextmanager
 def staged_file(path: Path, data: bytes, *, mode: int | None = None) -> Iterator[Path]:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
+    if mode is None and path.exists():
+        mode = stat.S_IMODE(path.stat().st_mode)
+    # Let the OS apply the umask for new files without changing process-wide state.
+    # Stage replacements privately until their original permissions are restored.
+    temporary = path.with_name(f".{uuid4().hex}.tmp")
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666 if mode is None else 0o600)
     try:
-        with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
-            temporary = Path(stream.name)
+        with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        if mode is None and path.exists():
-            mode = stat.S_IMODE(path.stat().st_mode)
         if mode is not None:
             temporary.chmod(mode)
         yield temporary
     finally:
-        if temporary is not None and temporary.exists():
+        if temporary.exists():
             temporary.chmod(0o600)
             temporary.unlink()
 
@@ -59,7 +65,7 @@ def staged_file(path: Path, data: bytes, *, mode: int | None = None) -> Iterator
 def atomic_write(path: Path, data: bytes, *, mode: int | None = None) -> None:
     path = path.resolve()
     with staged_file(path, data, mode=mode) as temporary:
-        temporary.replace(path)
+        replace_file(temporary, path)
 
 
 type Fingerprint = tuple[Path, str] | None
@@ -98,6 +104,24 @@ def check_fingerprints(expected: Mapping[Path, Fingerprint]) -> None:
             details={"files": sorted(conflicts)},
             hint="Reload the solution and reapply the changes.",
         )
+
+
+def replace_file(
+    temporary: Path, path: Path, *, expected: Mapping[Path, Fingerprint] | None = None
+) -> None:
+    """Retry short-lived Windows access, sharing and lock violations."""
+    delays = iter((0.01, 0.03, 0.09))
+    while True:
+        if expected is not None:
+            check_fingerprints(expected)
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError as err:
+            delay = next(delays, None)
+            if delay is None or getattr(err, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
 
 
 def validate_clean_output(output: Path, solution: Path, protected: Iterable[Path]) -> Path:
@@ -213,7 +237,7 @@ def model_save_files(
                 None if data is None else stat.S_IMODE(path.stat().st_mode),
             )
         )
-    atomic_write(journal, json.dumps(entries).encode("utf-8"))
+    atomic_write(journal, json.dumps(entries).encode("utf-8"), mode=0o600)
     try:
         yield
         journal.unlink()

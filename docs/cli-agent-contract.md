@@ -112,6 +112,8 @@ Unexecuted operations do not run. Each following CLI invocation reloads
 persisted state.
 
 Locking uses the resolved `.dm8s` path and the local system temporary directory.
+For `locked`, retry after the other operation finishes. For a file change
+reported as `conflict`, reload the affected files and review the changes first.
 Use one descriptor for concurrent DataM8 operations on writable Model and Base
 directories. Nested descriptors resolve configured paths from their own
 directory, including parent-relative and absolute paths.
@@ -156,6 +158,8 @@ All commands below support `--solution` and `--json`:
 - `solution update --data JSON` (or `--file FILE`, with `-` for stdin) applies a partial
   solution settings update and writes the `.dm8s` file. Paths are read and written in
   their original spelling. A supplied `generatorTargets` list replaces the existing list.
+  The resulting `basePath` and `modelPath` must point to existing directories.
+  An invalid root returns `validation_error` and leaves the descriptor unchanged.
 - `plugins list`, `plugins show ID`, `plugins ui-schema ID`,
   `plugins data-type-mappings ID` and `plugins connection-properties ID` inspect
   connector configuration without creating a connection.
